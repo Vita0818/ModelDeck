@@ -91,54 +91,198 @@ fn supports_max_reasoning_effort(model: &str) -> bool {
     )
 }
 
-/// Resolve the appropriate OpenAI `reasoning_effort` from an Anthropic request body.
-///
-/// Priority:
-/// 1. Explicit `output_config.effort` — preserves the user's intent directly.
-///    `low`/`medium`/`high`/`xhigh` map 1:1 (`xhigh` is what Claude Code's
-///    `/effort xhigh` sends); `max` stays `max` for models that support a
-///    distinct max tier, otherwise it falls back to `xhigh`. Unknown values are ignored.
-/// 2. Fallback: `thinking.type` + `budget_tokens`:
-///    - `adaptive` → `xhigh` (adaptive = maximum reasoning effort)
-///    - `enabled` with budget → `low` (<4 000) / `medium` (4 000–15 999) / `high` (≥16 000)
-///    - `enabled` without budget → `high` (conservative default)
-///    - `disabled` / absent → `None`
-pub fn resolve_reasoning_effort(body: &Value) -> Option<&'static str> {
+const EFFORT_ORDER: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+fn requested_anthropic_effort(body: &Value) -> Option<&str> {
+    let thinking_type = body.pointer("/thinking/type").and_then(Value::as_str);
+    if thinking_type == Some("disabled") {
+        return Some("none");
+    }
+    if let Some(effort) = body
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)
+    {
+        return EFFORT_ORDER.contains(&effort).then_some(effort);
+    }
+    if thinking_type != Some("enabled") {
+        return None;
+    }
+    let budget = body
+        .pointer("/thinking/budget_tokens")
+        .and_then(Value::as_u64);
+    match budget {
+        Some(budget) if budget < 4_000 => Some("low"),
+        Some(budget) if budget < 16_000 => Some("medium"),
+        _ => Some("high"),
+    }
+}
+
+fn catalog_reasoning_model<'a>(
+    provider: Option<&'a crate::provider::Provider>,
+    model: &str,
+) -> Option<&'a Value> {
+    provider?
+        .settings_config
+        .pointer("/modelCatalog/models")?
+        .as_array()?
+        .iter()
+        .find(|entry| {
+            entry
+                .get("model")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(model))
+        })
+}
+
+pub(super) fn anthropic_upstream_supports_effort(
+    body: &Value,
+    provider: Option<&crate::provider::Provider>,
+) -> bool {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let entry = catalog_reasoning_model(provider, model);
+    match entry
+        .and_then(|entry| entry.get("reasoningSupported"))
+        .and_then(Value::as_bool)
+    {
+        Some(supported) => supported,
+        None => {
+            supports_reasoning_effort(model)
+                || entry
+                    .and_then(|entry| entry.get("reasoningLevels"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|levels| !levels.is_empty())
+        }
+    }
+}
+
+pub(super) fn resolve_reasoning_effort_for(
+    body: &Value,
+    provider: Option<&crate::provider::Provider>,
+    platform_controls_effort: bool,
+) -> Option<&'static str> {
     let model = body
         .get("model")
         .and_then(|m| m.as_str())
         .unwrap_or_default();
-
-    // --- Priority 1: explicit output_config.effort ---
-    if let Some(effort) = body
-        .pointer("/output_config/effort")
-        .and_then(|v| v.as_str())
+    let entry = catalog_reasoning_model(provider, model);
+    if entry
+        .and_then(|entry| entry.get("reasoningSupported"))
+        .and_then(Value::as_bool)
+        == Some(false)
     {
-        return match effort {
-            "low" => Some("low"),
-            "medium" => Some("medium"),
-            "high" => Some("high"),
-            "xhigh" => Some("xhigh"),
-            "max" if supports_max_reasoning_effort(model) => Some("max"),
-            "max" => Some("xhigh"),
-            _ => None, // unknown value — do not inject
-        };
+        return None;
     }
-
-    // --- Priority 2: thinking.type + budget_tokens fallback ---
-    let thinking = body.get("thinking")?;
-    match thinking.get("type").and_then(|t| t.as_str()) {
-        Some("adaptive") => Some("xhigh"),
-        Some("enabled") => {
-            let budget = thinking.get("budget_tokens").and_then(|b| b.as_u64());
-            match budget {
-                Some(b) if b < 4_000 => Some("low"),
-                Some(b) if b < 16_000 => Some("medium"),
-                Some(_) => Some("high"),
-                None => Some("high"), // enabled but no budget — assume strong reasoning
-            }
+    let requested = requested_anthropic_effort(body)?;
+    let rank = EFFORT_ORDER.iter().position(|level| *level == requested)?;
+    let declared = entry
+        .and_then(|entry| entry.get("reasoningLevels"))
+        .and_then(Value::as_array)
+        .filter(|levels| !levels.is_empty());
+    if let Some(levels) = declared {
+        let supports = |level: &str| levels.iter().any(|value| value.as_str() == Some(level));
+        if requested == "none" {
+            return (platform_controls_effort || supports("none")).then_some("none");
         }
-        _ => None, // disabled or missing
+        let active_levels = &EFFORT_ORDER[1..];
+        return EFFORT_ORDER[1..=rank]
+            .iter()
+            .rev()
+            .chain(active_levels[rank..].iter())
+            .copied()
+            .find(|level| supports(level));
+    }
+    if platform_controls_effort {
+        return Some(EFFORT_ORDER[rank]);
+    }
+    if !supports_reasoning_effort(model) || requested == "none" {
+        return None;
+    }
+    let ceiling = if supports_max_reasoning_effort(model) {
+        "max"
+    } else {
+        "xhigh"
+    };
+    let max_rank = EFFORT_ORDER.iter().position(|level| *level == ceiling)?;
+    Some(EFFORT_ORDER[rank.min(max_rank).max(2)])
+}
+
+#[cfg(test)]
+fn resolve_reasoning_effort(body: &Value) -> Option<&'static str> {
+    if body.get("model").is_none() {
+        let mut body = body.clone();
+        body["model"] = json!("gpt-5");
+        return resolve_reasoning_effort_for(&body, None, false);
+    }
+    resolve_reasoning_effort_for(body, None, false)
+}
+
+pub(super) fn configure_anthropic_chat_reasoning(
+    result: &mut Value,
+    body: &Value,
+    provider: Option<&crate::provider::Provider>,
+) {
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if catalog_reasoning_model(provider, model)
+        .and_then(|entry| entry.get("reasoningSupported"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return;
+    }
+    let config = provider.and_then(|provider| {
+        crate::model_clients::provider_adapter::reasoning_config(provider, body)
+    });
+    let enabled = body.pointer("/thinking/type").and_then(Value::as_str);
+    let openrouter = config
+        .as_ref()
+        .is_some_and(|config| config.effort_param.as_deref() == Some("reasoning.effort"));
+    let config_supports_effort = config
+        .as_ref()
+        .is_some_and(|config| config.supports_effort == Some(true));
+    let mut effort = resolve_reasoning_effort_for(body, provider, config_supports_effort);
+    if enabled == Some("disabled") && config.is_some() {
+        effort = Some("none");
+    }
+    if openrouter
+        && config_supports_effort
+        && enabled == Some("enabled")
+        && body.pointer("/output_config/effort").is_none()
+    {
+        if let Some(budget) = body
+            .pointer("/thinking/budget_tokens")
+            .and_then(Value::as_u64)
+        {
+            result["reasoning"] = json!({"max_tokens":budget});
+            return;
+        }
+    }
+    let canonical = if let Some(effort) = effort {
+        json!({"reasoning":{"effort":effort}})
+    } else if enabled == Some("adaptive") && config.is_some() {
+        json!({"reasoning":{}})
+    } else {
+        return;
+    };
+    if let Some(config) = config {
+        super::transform_codex_chat::apply_reasoning_options(
+            result,
+            &canonical,
+            model,
+            Some(&config),
+        );
+        if openrouter && config_supports_effort && enabled == Some("adaptive") && effort.is_none() {
+            result["reasoning"] = json!({"enabled":true});
+        }
+    } else if let Some(effort) = effort {
+        result["reasoning_effort"] = json!(effort);
     }
 }
 
@@ -148,7 +292,51 @@ pub fn resolve_reasoning_effort(body: &Value) -> Option<&'static str> {
 /// 消费者），但保留其转换逻辑与下方测试套件，供代理转换路径复用 / 未来接线。
 #[allow(dead_code)]
 pub fn anthropic_to_openai(body: Value) -> Result<Value, ProxyError> {
-    anthropic_to_openai_with_reasoning_content(body, false)
+    anthropic_to_openai_for(body, false, None)
+}
+
+#[cfg(test)]
+fn anthropic_to_openai_with_reasoning_content(
+    body: Value,
+    preserve: bool,
+) -> Result<Value, ProxyError> {
+    anthropic_to_openai_for(body, preserve, None)
+}
+
+#[test]
+fn openrouter_claude_uses_unified_effort_and_budget() {
+    let provider = crate::provider::Provider::with_id(
+        "router".into(),
+        "OpenRouter".into(),
+        json!({"base_url":"https://openrouter.ai/api/v1","env":{"ANTHROPIC_BASE_URL":"https://openrouter.ai/api/v1"}}),
+        None,
+    );
+    for (controls, expected) in [
+        (
+            json!({"output_config":{"effort":"max"}}),
+            json!({"effort":"max"}),
+        ),
+        (
+            json!({"thinking":{"type":"adaptive"}}),
+            json!({"enabled":true}),
+        ),
+        (
+            json!({"thinking":{"type":"enabled","budget_tokens":6000}}),
+            json!({"max_tokens":6000}),
+        ),
+        (
+            json!({"thinking":{"type":"disabled"}}),
+            json!({"effort":"none"}),
+        ),
+    ] {
+        let mut body = json!({"model":"anthropic/claude-sonnet-5","messages":[]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(controls.as_object().unwrap().clone());
+        let outbound = anthropic_to_openai_for(body, false, Some(&provider)).unwrap();
+        assert_eq!(outbound["reasoning"], expected);
+        assert!(outbound.get("reasoning_effort").is_none());
+    }
 }
 
 /// Anthropic 请求 → OpenAI Chat Completions 请求
@@ -156,9 +344,10 @@ pub fn anthropic_to_openai(body: Value) -> Result<Value, ProxyError> {
 /// `preserve_reasoning_content` 仅用于明确需要 DeepSeek/MiMo
 /// `reasoning_content` 兼容字段的 provider。默认转换保持通用 OpenAI-compatible
 /// 请求体，避免向严格后端发送未知字段。
-pub fn anthropic_to_openai_with_reasoning_content(
+pub(super) fn anthropic_to_openai_for(
     body: Value,
     preserve_reasoning_content: bool,
+    provider: Option<&crate::provider::Provider>,
 ) -> Result<Value, ProxyError> {
     let mut result = json!({});
 
@@ -196,10 +385,18 @@ pub fn anthropic_to_openai_with_reasoning_content(
 
     // 转换 messages
     if let Some(msgs) = body.get("messages").and_then(|m| m.as_array()) {
+        let replay_openrouter_details = provider.is_some_and(|provider| {
+            super::ClaudeAdapter::new().provider_type(provider) == super::ProviderType::OpenRouter
+        });
         for msg in msgs {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             let content = msg.get("content");
-            let converted = convert_message_to_openai(role, content, preserve_reasoning_content)?;
+            let converted = convert_message_to_openai(
+                role,
+                content,
+                preserve_reasoning_content,
+                replay_openrouter_details,
+            )?;
             messages.extend(converted);
         }
     }
@@ -228,12 +425,7 @@ pub fn anthropic_to_openai_with_reasoning_content(
         result["stream"] = v.clone();
     }
 
-    // Map Anthropic thinking → OpenAI reasoning_effort
-    if supports_reasoning_effort(model) {
-        if let Some(effort) = resolve_reasoning_effort(&body) {
-            result["reasoning_effort"] = json!(effort);
-        }
-    }
+    configure_anthropic_chat_reasoning(&mut result, &body, provider);
 
     // 转换 tools (过滤 BatchTool)
     if let Some(tools) = body.get("tools").and_then(|t| t.as_array()) {
@@ -337,6 +529,7 @@ fn convert_message_to_openai(
     role: &str,
     content: Option<&Value>,
     preserve_reasoning_content: bool,
+    replay_openrouter_details: bool,
 ) -> Result<Vec<Value>, ProxyError> {
     let mut result = Vec::new();
 
@@ -362,8 +555,16 @@ fn convert_message_to_openai(
         // reasoning_parts: 仅在兼容 DeepSeek/MiMo thinking tool-call 路径时
         // 生成 reasoning_content，通用 OpenAI-compatible 路径不发送该非标准字段。
         let mut reasoning_parts = Vec::new();
+        let mut reasoning_details = Vec::new();
 
         for block in blocks {
+            if role == "assistant" && replay_openrouter_details {
+                if let Some(details) =
+                    super::reasoning_bridge::openrouter_reasoning_details_from_block(block)
+                {
+                    reasoning_details.extend(details);
+                }
+            }
             let block_type = block.get("type").and_then(|t| t.as_str()).unwrap_or("");
 
             match block_type {
@@ -448,7 +649,7 @@ fn convert_message_to_openai(
         flush_pending_chat_tool_media(&mut result, &mut pending_tool_media);
 
         // 添加带内容和/或工具调用的消息
-        if !content_parts.is_empty() || !tool_calls.is_empty() {
+        if !content_parts.is_empty() || !tool_calls.is_empty() || !reasoning_details.is_empty() {
             let mut msg = json!({"role": role});
 
             // 内容处理
@@ -468,6 +669,9 @@ fn convert_message_to_openai(
             // 工具调用
             if !tool_calls.is_empty() {
                 msg["tool_calls"] = json!(tool_calls);
+            }
+            if !reasoning_details.is_empty() {
+                msg["reasoning_details"] = json!(reasoning_details);
             }
 
             if preserve_reasoning_content && role == "assistant" && !tool_calls.is_empty() {
@@ -542,11 +746,29 @@ pub fn openai_to_anthropic(body: Value) -> Result<Value, ProxyError> {
     let mut content = Vec::new();
     let mut has_tool_use = false;
 
-    // DeepSeek provider 会把思考内容放在 message.reasoning_content。
-    if let Some(reasoning_content) = message.get("reasoning_content").and_then(|r| r.as_str()) {
-        if !reasoning_content.is_empty() {
-            content.push(json!({"type": "thinking", "thinking": reasoning_content}));
+    let details = message.get("reasoning_details").and_then(Value::as_array);
+    let visible =
+        details.map(|details| super::reasoning_bridge::openrouter_reasoning_text(details));
+    let thinking = visible
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            ["reasoning", "reasoning_content"].iter().find_map(|name| {
+                message
+                    .get(name)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty())
+            })
+        });
+    let signature = details
+        .and_then(|details| super::reasoning_bridge::encode_openrouter_reasoning_details(details));
+    match (thinking, signature) {
+        (Some(text), Some(signature)) => {
+            content.push(json!({"type":"thinking","thinking":text,"signature":signature}))
         }
+        (Some(text), None) => content.push(json!({"type":"thinking","thinking":text})),
+        (None, Some(data)) => content.push(json!({"type":"redacted_thinking","data":data})),
+        (None, None) => {}
     }
 
     // 文本/拒绝内容
@@ -1894,9 +2116,9 @@ mod tests {
     }
 
     #[test]
-    fn test_thinking_adaptive_maps_xhigh() {
+    fn test_thinking_adaptive_uses_upstream_default_effort() {
         let body = json!({"thinking": {"type": "adaptive"}});
-        assert_eq!(resolve_reasoning_effort(&body), Some("xhigh"));
+        assert_eq!(resolve_reasoning_effort(&body), None);
     }
 
     #[test]
@@ -1975,7 +2197,7 @@ mod tests {
         });
 
         let result = anthropic_to_openai(input).unwrap();
-        assert_eq!(result["reasoning_effort"], "xhigh");
+        assert!(result.get("reasoning_effort").is_none());
     }
 
     #[test]

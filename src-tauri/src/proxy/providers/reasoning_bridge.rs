@@ -9,6 +9,46 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use serde_json::{json, Value};
 
 pub(crate) const OPENAI_REASONING_ITEM_PREFIX: &str = "ccswitch-openai-reasoning-v1:";
+const OPENROUTER_REASONING_DETAILS_PREFIX: &str = "modeldeck-openrouter-reasoning-v1:";
+
+pub(crate) fn openrouter_reasoning_text(details: &[Value]) -> String {
+    details
+        .iter()
+        .filter_map(|detail| {
+            let field = match detail.get("type")?.as_str()? {
+                "reasoning.text" => "text",
+                "reasoning.summary" => "summary",
+                _ => return None,
+            };
+            detail.get(field)?.as_str()
+        })
+        .collect()
+}
+
+pub(crate) fn encode_openrouter_reasoning_details(details: &[Value]) -> Option<String> {
+    if details.is_empty() {
+        return None;
+    }
+    let bytes = serde_json::to_vec(details).ok()?;
+    Some(format!(
+        "{OPENROUTER_REASONING_DETAILS_PREFIX}{}",
+        URL_SAFE_NO_PAD.encode(bytes)
+    ))
+}
+
+pub(crate) fn openrouter_reasoning_details_from_block(block: &Value) -> Option<Vec<Value>> {
+    let field = match block.get("type")?.as_str()? {
+        "thinking" => "signature",
+        "redacted_thinking" => "data",
+        _ => return None,
+    };
+    let payload = block
+        .get(field)?
+        .as_str()?
+        .strip_prefix(OPENROUTER_REASONING_DETAILS_PREFIX)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
 
 pub(crate) fn reasoning_summary_text(item: &Value) -> String {
     item.get("summary")

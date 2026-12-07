@@ -16,6 +16,7 @@ export type ResourceTab = "providers" | "endpoints" | "matrix";
 export type Route =
   | { kind: "resources"; tab: ResourceTab }
   | { kind: "client"; client: ClientId }
+  | { kind: "harnesses" }
   | { kind: "usage" }
   | { kind: "settings"; tab?: string };
 
@@ -55,6 +56,8 @@ export function parseRoute(raw: string | null): Route | null {
       return isClientId(value) ? { kind: "client", client: value } : null;
     case "usage":
       return { kind: "usage" };
+    case "harnesses":
+      return { kind: "harnesses" };
     case "settings":
       return { kind: "settings", tab: value };
     default:

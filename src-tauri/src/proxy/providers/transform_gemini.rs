@@ -357,6 +357,39 @@ fn build_generation_config(body: &Value) -> Option<Value> {
     if let Some(value) = body.get("stop_sequences") {
         config.insert("stopSequences".to_string(), value.clone());
     }
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mode = body.pointer("/thinking/type").and_then(Value::as_str);
+    let effort = body
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str);
+    if is_gemini_3_series(model) {
+        let flash = model.contains("flash");
+        let level = match (mode, effort) {
+            (Some("disabled"), _) if flash => Some("MINIMAL"),
+            (Some("disabled"), _) => Some("LOW"),
+            (_, Some("minimal")) if flash => Some("MINIMAL"),
+            (_, Some("minimal" | "low")) => Some("LOW"),
+            (_, Some("medium")) if flash || model.contains("3.1-pro") => Some("MEDIUM"),
+            (_, Some("medium" | "high" | "xhigh" | "max" | "ultra")) => Some("HIGH"),
+            _ => None,
+        };
+        if let Some(level) = level {
+            config.insert("thinkingConfig".to_owned(), json!({"thinkingLevel": level}));
+        }
+    } else if mode == Some("enabled") && model.contains("gemini-2.5") {
+        if let Some(budget) = body
+            .pointer("/thinking/budget_tokens")
+            .and_then(Value::as_u64)
+        {
+            config.insert(
+                "thinkingConfig".to_owned(),
+                json!({"thinkingBudget": budget}),
+            );
+        }
+    }
 
     if config.is_empty() {
         None

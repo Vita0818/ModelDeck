@@ -3,6 +3,31 @@ import {
   deckProviderPresets,
   searchDeckPresets,
 } from "@/config/deckProviderPresets";
+import { presetReasoningLevels } from "@/lib/api/deck";
+
+it("seeds provider-specific tiers when a reasoning preset supports effort", () => {
+  expect(
+    presetReasoningLevels(
+      "gpt-5.6-sol",
+      "openai-responses",
+      "https://api.openai.com/v1",
+    ),
+  ).toEqual(["low", "medium", "high", "xhigh", "max"]);
+  expect(
+    presetReasoningLevels(
+      "deepseek-v4-pro",
+      "openai-chat",
+      "https://api.deepseek.com",
+    ),
+  ).toEqual(["high", "max"]);
+  expect(
+    presetReasoningLevels(
+      "claude-haiku-4-5",
+      "anthropic",
+      "https://api.anthropic.com",
+    ),
+  ).toEqual([]);
+});
 import { PROTOCOLS } from "@/lib/api/deck";
 
 /**
@@ -71,5 +96,11 @@ describe("deck provider presets", () => {
     expect(searchDeckPresets("").length).toBe(deckProviderPresets.length);
     expect(searchDeckPresets("moonshot.cn").length).toBeGreaterThan(0);
     expect(searchDeckPresets("zzz-no-such-provider")).toHaveLength(0);
+  });
+
+  it("excludes the retired Copilot upstream from the preset library", () => {
+    expect(searchDeckPresets("GitHub Copilot")).toHaveLength(0);
+    expect(searchDeckPresets("githubcopilot.com")).toHaveLength(0);
+    expect(searchDeckPresets("DeepSeek").length).toBeGreaterThan(0);
   });
 });

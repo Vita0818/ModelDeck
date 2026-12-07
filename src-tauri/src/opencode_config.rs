@@ -50,7 +50,7 @@ fn get_opencode_data_dir() -> PathBuf {
         }
     }
 
-    // OpenCode 使用 xdg-basedir，不遵守 macOS/Windows 平台约定，
+    // OpenCode 在 macOS 上也使用 xdg-basedir，
     // 所有平台默认都落在 ~/.local/share/opencode
     crate::config::get_home_dir()
         .join(".local")

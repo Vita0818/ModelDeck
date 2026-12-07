@@ -6,15 +6,18 @@ ModelDeck 是独立维护的个人桌面项目，用于管理模型提供商、�
 
 ## 当前版本：v0.4.2
 
-产品保留三个入口：
+产品提供四个入口：
 
 - **资源管理**：统一配置提供商、凭据、模型能力和推理档位，通过端点提供模型别名与路由。
 - **客户端连接**：为客户端选择端点、默认模型和辅助模型，明确应用或恢复原生配置。
+- **Harness 管理**：检测全部支持的客户端，下载与更新 CLI，访问桌面端官方下载，查看后台任务和执行日志，详见 [Harness 管理说明](docs/HARNESS_MANAGEMENT.md)。
 - **用量与设置**：读取支持客户端的实际用量记录，管理计价、网关、网络代理、窗口、配置目录、日志和本地数据库备份。
 
-支持 **Codex CLI、Claude Code、Claude Desktop、Antigravity CLI、Cursor CLI、Cursor GUI、Grok、Muse Code、OpenCode、Hermes、DeepSeek Harness（DSH）、GitHub Copilot CLI、GitHub Copilot 桌面端**。DSH 与 Copilot CLI 使用受管启动命令连接共享端点，配置方式见[两层管理说明](docs/TWO_LAYER_MODELDECK.md#deepseek-harness-与-github-copilot)。原生用量采集保留 Claude Code、Codex CLI、OpenCode、Grok 的解析器；其他客户端继续显示已有记录，覆盖范围以用量页的数据源说明为准。
+支持 **Codex CLI、Claude Code、Claude Desktop、Antigravity CLI、Cursor CLI、Cursor GUI、Grok、Muse Code、OpenCode、Hermes**。原生用量采集覆盖 Claude Code、Codex CLI、OpenCode 和 Grok。其他客户端的历史记录仍可查看，覆盖范围见用量页的数据源说明。
 
-Memory、MCP、Skills、提示词、会话浏览、OpenClaw 工作区、OAuth 账号中心、云同步、自动故障切换、脚本额度查询、工具安装器和应用自动更新的管理入口与运行时实现已移除。MiniMax Code、OpenClaw、Pi、Gemini CLI 的原生管理与用量采集也不参与构建。Gemini 模型协议仍保留，供模型连接与 Antigravity 使用。
+DeepSeek Harness（DSH）、OpenClaw 和 GitHub Copilot 集成已停用。旧客户端绑定作为历史记录保留。[现有数据与升级行为](docs/TWO_LAYER_MODELDECK.md#现有数据)
+
+Memory、MCP、Skills、提示词、会话浏览、OpenClaw 工作区、OAuth 账号中心、云同步、自动故障切换、脚本额度查询和应用自动更新的管理入口与运行时实现已移除。MiniMax Code、OpenClaw、Pi、Gemini CLI 的原生管理与用量采集也不参与构建。Gemini 模型协议仍保留，供模型连接与 Antigravity 使用。
 
 保留各提供商的认证头、端点拼接、请求字段、推理参数和流式协议转换。编辑资源路由会影响所有引用它的连接；连接只保存引用，不复制另一套上游凭据与模型目录。
 
@@ -22,7 +25,11 @@ Memory、MCP、Skills、提示词、会话浏览、OpenClaw 工作区、OAuth �
 
 ## 原生配置与数据
 
-资源保存在 `model-deck.json`。首次迁移和链接导入只保存模型资源及选择；使用「保存并应用」才会写入客户端配置。应用前保存所管理文件的快照，恢复时检查文件是否被外部修改。
+资源保存在 `model-deck.json`。首次迁移和链接导入只保存模型资源及选择；使用「保存并应用」才会写入客户端配置。应用前保存所管理文件的快照；恢复时撤回受管模型字段，保留客户端后来保存的其他设置，仅在受管字段冲突时停止。Cursor GUI 按模型字段恢复，不回写整份旧账号与会话数据库。
+
+已应用连接缺少原始快照时，恢复会先将当前状态存入 `deck-recovery/`，再撤销可确认的 ModelDeck 连接覆盖，并明确提示历史自定义模型设置无法还原。客户端原有登录由客户端继续维护。
+
+正常退出会先恢复全部已应用客户端的原生配置，再停止网关；恢复发生冲突时取消退出，应用和网关保持运行。关闭到托盘继续维持连接；应用内重启保留已应用连接。已启动的客户端需重新启动以读取恢复后的配置。原生恢复不清除已保存的模型资源与选择。
 
 客户端已有的记忆文件、MCP 配置和其他非模型设置由客户端自己维护。ChatGPT 桌面端及其官方 OAuth 登录属于豁免范围。Codex CLI 的应用与恢复只管理模型配置和生成目录，保留官方登录文件；旧备份中的登录快照也不会被回写。
 
@@ -45,17 +52,16 @@ pnpm dev
 pnpm typecheck
 pnpm format:check
 pnpm test:unit
-cd src-tauri
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+pnpm check:rust
 ```
 
 ModelDeck 桌面版面向 macOS。使用 `pnpm build` 构建应用，或运行 `./scripts/build-modeldeck-macos.sh` 校验应用签名并生成 ZIP。压缩包保存在 `release/v<版本>/`。构建产物不纳入 Git。
 
 `pnpm dev`、`pnpm build` 和 `pnpm tauri` 共用 `scripts/tauri.mjs`。macOS 上该入口会检查 Rust，并在需要时使用 Homebrew 已安装的 Z3 库。前端构建会加载生成的库分块，检查会导致空白窗口的初始化循环。
 
-开发和测试构建保留文件与行号信息，关闭完整调试符号和增量对象缓存。`src-tauri/target` 是可重建的编译目录，可用 `cargo clean` 清理；已安装应用、本地配置、用量记录和 `release/` 归档不依赖该目录。
+`pnpm build` 使用项目的 Cargo 工具链，将中间文件写入临时目录，结束时清理。应用包仍输出到原来的目标目录。需要跨次构建复用中间文件时，可以设置 `CARGO_BUILD_BUILD_DIR`。`pnpm check:rust` 在临时目录运行 Rustfmt、Clippy 和测试，结束时一并清理。
+
+开发和测试构建保留文件与行号信息，关闭完整调试符号和增量对象缓存。可运行 `cargo clean --manifest-path src-tauri/Cargo.toml` 清理默认的本机 Cargo 目标目录。
 
 ## 来源与许可
 

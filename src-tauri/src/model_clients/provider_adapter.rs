@@ -5,6 +5,12 @@ use crate::proxy::{
     error::ProxyError,
     providers::{self, ClaudeAdapter, CodexAdapter, GeminiAdapter, ProviderAdapter},
 };
+use axum::{
+    http::header,
+    response::{IntoResponse, Response},
+    Json,
+};
+use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{json, Value};
 use std::sync::LazyLock;
 
@@ -81,7 +87,7 @@ pub(crate) fn project(p: &ClientProfile, key: &str) -> Provider {
         json!({
             "base_url":p.endpoint,"baseUrl":p.endpoint,"api_key":key,"apiKey":key,
             "auth":{"OPENAI_API_KEY":key},"env":env,
-            "modelCatalog":{"models":p.models.iter().map(|m|json!({"model":m.id,"reasoningLevels":m.reasoning})).collect::<Vec<_>>()}
+            "modelCatalog":{"models":p.models.iter().map(|m|json!({"model":m.id,"reasoningLevels":m.reasoning,"reasoningSupported":m.reasoning_supported})).collect::<Vec<_>>()}
         }),
         None,
     );
@@ -181,26 +187,128 @@ pub(crate) fn url(p: &ClientProfile, endpoint: &str) -> String {
     adapter(&p.protocol).build_url(&p.endpoint, endpoint)
 }
 
+pub(crate) fn anthropic_count_url(p: &ClientProfile) -> Option<String> {
+    let endpoint = url(p, "/v1/messages/count_tokens");
+    if endpoint != p.endpoint {
+        return Some(endpoint);
+    }
+    let mut url = reqwest::Url::parse(&endpoint).ok()?;
+    let path = url.path().trim_end_matches('/');
+    if path.ends_with("/messages/count_tokens") {
+        return Some(endpoint);
+    }
+    if !path.ends_with("/messages") {
+        return None;
+    }
+    url.set_path(&format!("{path}/count_tokens"));
+    Some(url.into())
+}
+
+pub(crate) async fn upstream_error(mut upstream: reqwest::Response) -> Response {
+    const MAX_ERROR_BYTES: usize = 1024 * 1024;
+    let status = upstream.status();
+    let headers = upstream.headers().clone();
+    let mut body = Vec::new();
+    let structured = loop {
+        match upstream.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_ERROR_BYTES - body.len() => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => {
+                break serde_json::from_slice::<Value>(&body)
+                    .ok()
+                    .filter(Value::is_object)
+            }
+            _ => break None,
+        }
+    };
+    let body = structured.unwrap_or_else(|| {
+        json!({"error":{"type":"modeldeck_error","message":format!("Upstream returned HTTP {}", status.as_u16())}})
+    });
+    let mut response = (status, Json(body)).into_response();
+    for name in [
+        header::RETRY_AFTER,
+        header::HeaderName::from_static("request-id"),
+        header::HeaderName::from_static("x-request-id"),
+    ] {
+        if let Some(value) = headers.get(&name) {
+            response.headers_mut().insert(name, value.clone());
+        }
+    }
+    response
+}
+
 pub(crate) fn authenticate(
     request: reqwest::RequestBuilder,
     p: &ClientProfile,
     key: &str,
 ) -> Result<reqwest::RequestBuilder, ProxyError> {
-    let mut request = request;
-    if p.protocol == "anthropic" {
-        request = request.header("anthropic-version", "2023-06-01");
+    authenticate_with_anthropic_headers(request, p, key, &HeaderMap::new())
+}
+
+pub(crate) fn append_anthropic_beta(headers: &mut HeaderMap, beta: HeaderValue) {
+    let beta_values = headers.get_all("anthropic-beta");
+    let requested = beta.as_bytes();
+    if beta_values.iter().any(|value| {
+        value
+            .as_bytes()
+            .split(|byte| *byte == b',')
+            .any(|part| part.trim_ascii().eq_ignore_ascii_case(requested))
+    }) {
+        return;
     }
-    if key.is_empty() {
-        return Ok(request);
+    let mut merged = Vec::new();
+    for value in beta_values.iter() {
+        if !merged.is_empty() {
+            merged.extend_from_slice(b", ");
+        }
+        merged.extend_from_slice(value.as_bytes());
     }
-    let provider = project(p, key);
-    let adapter = adapter(&p.protocol);
-    if let Some(auth) = adapter.extract_auth(&provider) {
-        for (name, value) in adapter.get_auth_headers(&auth)? {
-            request = request.header(name, value);
+    if !merged.is_empty() {
+        merged.extend_from_slice(b", ");
+    }
+    merged.extend_from_slice(requested);
+    if let Ok(value) = HeaderValue::from_bytes(&merged) {
+        headers.insert("anthropic-beta", value);
+    }
+}
+
+pub(crate) fn authenticate_with_anthropic_headers(
+    mut request: reqwest::RequestBuilder,
+    p: &ClientProfile,
+    key: &str,
+    client_headers: &HeaderMap,
+) -> Result<reqwest::RequestBuilder, ProxyError> {
+    let is_anthropic = p.protocol == "anthropic";
+    let mut protocol_headers = HeaderMap::new();
+    if is_anthropic {
+        for name in ["anthropic-version", "anthropic-beta"] {
+            for value in client_headers.get_all(name) {
+                protocol_headers.append(name, value.clone());
+            }
         }
     }
-    Ok(request)
+    if !key.is_empty() {
+        let provider = project(p, key);
+        let adapter = adapter(&p.protocol);
+        if let Some(auth) = adapter.extract_auth(&provider) {
+            for (name, value) in adapter.get_auth_headers(&auth)? {
+                if is_anthropic && name == "anthropic-beta" {
+                    append_anthropic_beta(&mut protocol_headers, value);
+                } else if is_anthropic && name == "anthropic-version" {
+                    protocol_headers.entry(name).or_insert(value);
+                } else {
+                    request = request.header(name, value);
+                }
+            }
+        }
+    }
+    if is_anthropic {
+        protocol_headers
+            .entry("anthropic-version")
+            .or_insert(HeaderValue::from_static("2023-06-01"));
+    }
+    Ok(request.headers(protocol_headers))
 }
 
 #[cfg(test)]
@@ -209,6 +317,41 @@ mod tests {
     fn profile(protocol: &str, endpoint: &str) -> ClientProfile {
         serde_json::from_value(json!({"connectionName":"Upstream","endpoint":endpoint,"protocol":protocol,"models":[],"defaultModel":"model"})).unwrap()
     }
+    #[test]
+    fn native_anthropic_headers_keep_client_version_and_merge_required_betas() {
+        let endpoint = "https://api.anthropic.example";
+        let profile = profile("anthropic", endpoint);
+        let client = reqwest::Client::new();
+        let version = authenticate(client.post(endpoint), &profile, "")
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(version.headers()["anthropic-version"], "2023-06-01");
+        let mut headers = HeaderMap::new();
+        headers.insert("anthropic-version", HeaderValue::from_static("2026-10-21"));
+        headers.append(
+            "anthropic-beta",
+            HeaderValue::from_static("effort-2025-11-24"),
+        );
+        headers.append(
+            "anthropic-beta",
+            HeaderValue::from_static("interleaved-thinking-2025-05-14"),
+        );
+        let beta = HeaderValue::from_static("context-1m-2025-08-07");
+        append_anthropic_beta(&mut headers, beta.clone());
+        append_anthropic_beta(&mut headers, beta);
+        let request =
+            authenticate_with_anthropic_headers(client.post(endpoint), &profile, "", &headers)
+                .unwrap()
+                .build()
+                .unwrap();
+        assert_eq!(request.headers()["anthropic-version"], "2026-10-21");
+        assert_eq!(
+            request.headers()["anthropic-beta"],
+            "effort-2025-11-24, interleaved-thinking-2025-05-14, context-1m-2025-08-07"
+        );
+    }
+
     #[test]
     fn inherited_auth_distinguishes_openrouter_bearer_and_anthropic_api_key() {
         let client = reqwest::Client::new();

@@ -25,16 +25,26 @@
 选择主切换栏中的客户端，然后选择端点、默认对外模型和可选的辅助模型。
 
 - **保存选择**：保存引用关系，保留当前客户端配置。
-- **保存并应用**：启动网关，为该客户端生成原生配置或启动命令。
-- **恢复原生配置**：恢复首次应用前的配置。如果原生文件在应用后又被其他程序修改，恢复会停止并说明对应文件，以保留这些修改。
+- **保存并应用**：确认客户端可用后启动网关，并生成原生配置或启动命令。客户端尚未安装时可以先保存选择。
+- **恢复原生配置**：撤回 ModelDeck 写入的模型连接，恢复接管前的模型设置，继续使用客户端原有的登录与配置。客户端后来保存的偏好、MCP 配置和刷新后的账号信息会保留；多次应用也不会把这些设置回退到旧快照。仅当同一个受管字段又被外部修改、或配置无法安全解析时，恢复会停止并说明冲突位置。恢复无需选择或创建另一个端点；桌面客户端恢复后需重新启动。
 
-Claude Code、Antigravity、Muse、Cursor CLI、DeepSeek Harness 和 GitHub Copilot CLI 使用页面提供的托管启动命令；命令调用原来的客户端可执行文件，已应用连接的命令在重新打开页面后仍可查看。Claude Code 不支持在 settings.json 中持久保存 max，托管命令通过 --effort 设置所选模型的默认档位，不设置会锁定运行时选择的环境变量。显式 --effort 和会话中的 /effort 可覆盖初始值。当前 Muse 会把 ultra 和 xhigh 都发成 xhigh，网关保留该原生值，不将其升级为 max。该版本无法原生发送 max，托管启动默认使用其支持的 xhigh，实际请求仍以客户端发送的值为准。Cursor GUI 和 Claude Desktop 需要重启客户端加载配置。
+恢复不会创建或管理 OAuth／订阅账号。原来的登录已过期时，请在客户端中重新登录。恢复会保留资源管理中的提供商和已保存的端点选择；只有再次点击「保存并应用」才会重新接管连接。Cursor GUI 按数据库中的受管模型字段恢复，保留其他账号、会话和设置记录。
+
+如果已应用记录仍在，但 `deck-backups/` 中的原始快照已丢失，恢复会先在 `deck-recovery/` 保存当前状态，然后仅撤销能确认由 ModelDeck 写入的连接覆盖，交还给客户端的原生配置。界面会明确提示无法还原历史自定义模型设置，不把这次恢复称为完整快照还原。地址和凭据不匹配或配置无法解析时会停止，不清空整个配置文件。对缺少快照的已应用连接再次应用时，也会采用此恢复基线，避免把现有的受管连接误记为接管前状态。
+
+正常退出 ModelDeck 时，会先检查并恢复所有已应用客户端的原生配置，再停止网关、结束进程。旧版 `model-clients.json` 中仍启用的连接也参与恢复；提供商、模型、端点和已保存的客户端选择保留，再次打开应用不会自动重新接管客户端。恢复会先检查全部客户端，再统一写入配置和启用记录；遇到配置冲突或正在运行的 Cursor GUI，会取消退出、保留网关运行并显示原因。
+
+启用「关闭到托盘」时，关闭窗口会隐藏应用并继续提供当前连接。应用内「重启」会保留已应用连接，由重新启动的网关继续转发。配置恢复对重新启动的 harness 生效；已经运行的 CLI 或桌面客户端可能仍持有旧地址，需要重新启动。强制结束或进程崩溃不能保证执行退出恢复。
+
+退出恢复时，能定位原始可执行文件的托管 CLI 启动命令会保留，改为直接调用原客户端、原样传递参数，不再注入模型、档位、网关地址或凭据。这样已有的 shell 别名和快捷命令在退出后仍可使用；原先存在的自定义启动文件则按原始快照恢复。
+
+Claude Code、Antigravity、Muse、Cursor CLI 使用页面提供的托管启动命令。命令调用原来的客户端可执行文件，已应用连接的命令在重新打开页面后仍可查看。Claude Code 的托管命令用 --effort 设置默认档位，包括 settings.json 无法持久化的 max。显式 --effort 和会话中的 /effort 可覆盖初始值。当前 Muse 会把 ultra 和 xhigh 都发成 xhigh，网关保留实际收到的档位。Muse 的托管启动以 xhigh 代替原生命令无法设置的 max。Cursor GUI 和 Claude Desktop 需要重启客户端加载配置。
 
 每个 harness 保存的是端点 ID、默认模型名、辅助模型名和必要的原生适配信息。模型目录从全局资源生成。新增、删除对外模型或修改目录中的上下文信息后，再应用一次需要更新原生模型菜单的客户端。
 
 ## 兼容组合
 
-「资源管理 → 兼容范围」列出每个端点与十三个 harness 的兼容模型数量。完全兼容时可以自由组合；数量按实际协议转换和客户端限制计算。
+「资源管理 → 兼容范围」列出每个端点与十个 harness 的兼容模型数量。数量按实际协议转换和客户端限制计算。
 
 | harness 接入协议 | 可调用的上游协议 |
 | --- | --- |
@@ -43,7 +53,7 @@ Claude Code、Antigravity、Muse、Cursor CLI、DeepSeek Harness 和 GitHub Copi
 | Gemini | Gemini、Chat Completions |
 | OpenAI Chat Completions | Chat Completions |
 
-OpenCode、Hermes、DSH、Copilot CLI 和 Copilot 桌面端 根据端点及模型自动选择 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 接入协议。已应用的协议会保留在绑定中；资源修改不能使已有绑定失去兼容性。
+OpenCode 和 Hermes 根据端点及模型自动选择 Anthropic Messages、OpenAI Chat Completions 或 OpenAI Responses 接入协议。已应用的协议会保留在绑定中，资源修改须通过现有绑定的协议校验。
 
 普通 Cursor 云端 CLI 与 Cursor GUI 使用公开可访问的 HTTPS 网关地址。端点的「公开网关地址」填写该端点的外部入口，例如 `https://gateway.example/deck/<端点 ID>`。选择经过校验的官方 `cursor-agent-local` 可执行文件后，Cursor CLI 使用本机网关和官方 authless 模式；该本地运行包需单独准备，当前验证的版本与路径见 [本地 CLI 验证](../harness-tests/cursor-direct/README.md)。客户端使用网关接入凭据，上游密钥仍留在 ModelDeck。
 
@@ -51,23 +61,11 @@ Claude Desktop 的对外模型名需要符合其原生菜单要求，例如 `cla
 
 托管客户端配置使用固定的网关监听端口。在设置中配置端口后再应用选择。
 
-## DeepSeek Harness 与 GitHub Copilot
-
-在客户端列表中选择 **DeepSeek Harness** 或 **GitHub Copilot CLI**，选择端点和默认模型后点击「保存并应用」。需要已安装对应客户端；可执行文件留空时会从 PATH 和常见安装目录查找，也可以指定原始可执行文件的绝对路径。受管启动命令目前支持 macOS 和 Linux。
-
-DSH 使用官方 profile 的 `--patch` 配置层，生成 `deck-clients/dsh.patch.yml`，配置 `llm-pi-ai` 模型目录、默认模型和标题辅助模型。目录保留上下文、输出上限、图片输入能力及 DSH 支持的推理档位；不支持的原生档位不会改名为其他档位。默认打开 Web 界面；在启动命令后添加 `headless "任务"`、`web --port 3080` 或 `--profile <名称>` 可切换运行方式。原有 profile、插件、凭据和会话继续由 DSH 管理。此适配面向支持 `--profile` / `--patch` 的新版 DSH，不使用旧版 `settings.yaml` 导入机制。
-
-Copilot CLI 使用官方 BYOK 接口。启动命令设置独立的提供商配置路径和当前模型的上下文、输出上限；可以通过 `--model <对外模型名>` 选择同一连接中的其他模型。Copilot CLI 当前没有独立辅助模型选择，连接页不提供该字段。原生登录、用户提供商目录和其他偏好继续由 Copilot 管理。
-
-**GitHub Copilot 桌面端**是独立的客户端入口。它写入原生模型提供商、模型目录和本机新会话默认选择；应用后完全退出并重新打开 GitHub Copilot，已有会话仍保留自己的模型选择。桌面端适配已核对 macOS 1.0.19 的数据库结构；未知结构会在修改前停止。
-
-桌面端只维护专属 ModelDeck 提供商及其模型行，不复制或回写账号表、会话内容或整份数据库。它使用端点的本地访问令牌，原有提供商及钥匙串登录不参与修改；恢复时检查这些模型行是否被外部编辑，并保留用户后来选择的其他提供商模型。更换网关端口后需要重新应用桌面端连接。
-
-两个 CLI 启动命令都会在运行时读取 `deck-gateway-url`，跟随当前网关端口；它们只持有端点的本地访问令牌，上游密钥仍由 ModelDeck 解析。配置和命令保存在 ModelDeck 数据目录的 `deck-clients/` 与 `bin/` 下，应用失败会回滚，恢复操作会检查外部修改。修改资源目录后重新应用以刷新原生目录；上游路由和凭据修改在后续网关请求中生效。
-
-参考：[DSH 启动命令](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/cli-help.md)、[DSH 自定义模型 API](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/user/guide/providers.md)、[Copilot CLI BYOK](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/use-byok-models)、[Copilot 桌面端自定义模型](https://docs.github.com/en/copilot/how-tos/github-copilot-app/use-byok-models)、[Copilot CLI 提供商配置路径](https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference#providersjson)。
-
 ## 现有数据
+
+DSH、OpenClaw 和 GitHub Copilot CLI／桌面端的旧绑定在读取时停用，并在下次保存资源时归档。旧启动命令和桌面连接请求这些客户端的专用入口时会收到 404。Copilot 上游资源的旧记录仍可编辑或删除，对应模型已从选择器和网关目录中移除。
+
+客户端的原生配置和 ModelDeck 的原有备份会保留。需要还原旧版写入的原生配置时，可在升级前通过旧版使用「恢复原生配置」。
 
 首次打开会读取旧版本的提供商和客户端连接，按地址、协议、凭据合并资源，再建立引用关系。同一凭据下的同一模型复用全局模型资源；不同账号或密钥保持独立。
 

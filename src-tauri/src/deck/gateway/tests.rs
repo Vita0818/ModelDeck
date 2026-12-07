@@ -117,6 +117,29 @@ fn cursor_catalog_describes_only_compatible_api_and_model_capabilities() {
     assert!(!result.to_string().contains("real-model"));
 }
 
+#[test]
+fn bare_anthropic_catalog_projects_claude_capabilities() {
+    let mut store = crate::deck::tests::fixture();
+    store.endpoints.get_mut("entry").unwrap().protocols = vec![Protocol::Anthropic];
+    store.providers.get_mut("upstream").unwrap().protocol = Protocol::Anthropic;
+    let model = store.models.get_mut("resource").unwrap();
+    model.upstream_id = "anthropic/claude-sonnet-5.5".into();
+    model.context = 1_000_000;
+    model.output = 128_000;
+    let result = catalog(&store, &store.endpoints["entry"], "v1/models", None);
+    let models = result["data"].as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    let entry = &models[0];
+    assert_eq!(entry["api_types"], json!(["anthropic_messages"]));
+    assert_eq!(entry["max_input_tokens"], 1_000_000);
+    assert_eq!(entry["max_output_tokens"], 128_000);
+    assert_eq!(entry["max_tokens"], 128_000);
+    assert_eq!(entry["supports_1m"], true);
+    assert_eq!(entry["prefer_1m"], true);
+    assert_eq!(entry["max_effort_level"], "max");
+    assert_eq!(entry["behaves_as"], "claude-sonnet-5-5");
+}
+
 async fn mock_upstream() -> (
     String,
     Arc<Mutex<Vec<(HeaderMap, Value)>>>,
@@ -152,6 +175,254 @@ fn request(path: &str, body: Value, token: &str) -> Request {
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap()
+}
+
+#[tokio::test]
+async fn claude_native_preserves_protocol_headers_counts_and_upstream_errors() {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let requests = recorded.clone();
+    let upstream = Router::new().fallback(post(
+        move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                let is_count = uri.path().ends_with("/count_tokens");
+                requests.lock().unwrap().push((uri, headers, body.clone()));
+                if is_count {
+                    return Json(json!({"input_tokens": 123})).into_response();
+                }
+                (
+                    StatusCode::BAD_REQUEST,
+                    [("request-id", "req_mock")],
+                    Json(json!({"type":"error","error":{"type":"invalid_request_error","code":"prompt_too_long","message":"prompt is too long"}})),
+                )
+                    .into_response()
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut store = crate::deck::tests::fixture();
+    let provider = store.providers.get_mut("upstream").unwrap();
+    provider.protocol = Protocol::Anthropic;
+    provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+    for (client, path, status) in [
+        (None, "v1/messages/count_tokens", StatusCode::OK),
+        (Some("claude"), "v1/messages", StatusCode::BAD_REQUEST),
+        (
+            Some("claude-desktop"),
+            "v1/messages/count_tokens",
+            StatusCode::OK,
+        ),
+    ] {
+        let mut body = json!({"model":"claude-sonnet-5 [1M]","messages":[]});
+        if !path.ends_with("count_tokens") {
+            body["max_tokens"] = json!(12_000);
+            body["thinking"] = json!({"type":"enabled","budget_tokens":10_000});
+        }
+        let mut request = request(path, body, "gateway-only");
+        *request.uri_mut() = format!("/deck/entry/{path}?beta=true&key=local-only")
+            .parse()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("anthropic-version", HeaderValue::from_static("2026-10-21"));
+        request.headers_mut().insert(
+            "anthropic-beta",
+            HeaderValue::from_static("effort-2025-11-24, interleaved-thinking-2025-05-14"),
+        );
+        let response = serve(&store, "entry", client, None, path, request).await;
+        assert_eq!(response.status(), status);
+        if status == StatusCode::BAD_REQUEST {
+            assert_eq!(response.headers()["request-id"], "req_mock");
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let payload: Value = serde_json::from_slice(&bytes).unwrap();
+        if path.ends_with("count_tokens") {
+            assert_eq!(payload, json!({"input_tokens":123}));
+        } else {
+            assert_eq!(payload["error"]["code"], "prompt_too_long");
+            assert_eq!(payload["error"]["message"], "prompt is too long");
+        }
+        let records = recorded.lock().unwrap();
+        let (uri, headers, body) = records.last().unwrap();
+        assert_eq!(uri.path(), format!("/{path}"));
+        assert_eq!(uri.query(), Some("beta=true"));
+        assert_eq!(headers["anthropic-version"], "2026-10-21");
+        assert_eq!(
+            headers["anthropic-beta"],
+            "effort-2025-11-24, interleaved-thinking-2025-05-14, context-1m-2025-08-07"
+        );
+        assert_eq!(headers["x-api-key"], "upstream-only");
+        assert_eq!(body["model"], "real-model");
+        if path.ends_with("count_tokens") {
+            assert!(body.get("max_tokens").is_none());
+            assert!(body.get("output_config").is_none());
+        } else {
+            assert_eq!(body["max_tokens"], 8192);
+            assert_eq!(body["thinking"]["budget_tokens"], 8191);
+            assert!(body.get("output_config").is_none());
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn claude_responses_resolves_effort_once_and_requests_summaries() {
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let requests = recorded.clone();
+    let app = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let requests = requests.clone();
+            async move {
+                requests.lock().unwrap().push(body);
+                Json(json!({"id":"response","object":"response","status":"completed","output":[]}))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut store = crate::deck::tests::fixture();
+    let provider = store.providers.get_mut("upstream").unwrap();
+    provider.base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    provider.protocol = Protocol::OpenaiResponses;
+    let model = store.models.get_mut("resource").unwrap();
+    model.upstream_id = "gpt-6.2-sol".into();
+    model.reasoning = ["none", "low", "high", "xhigh"].map(str::to_owned).to_vec();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = "v1/messages";
+    for (extra, expected) in [
+        (
+            json!({"thinking":{"type":"adaptive"}}),
+            json!({"effort":"high","summary":"auto"}),
+        ),
+        (
+            json!({"thinking":{"type":"adaptive"},"output_config":{"effort":"max"}}),
+            json!({"effort":"xhigh","summary":"auto"}),
+        ),
+        (
+            json!({"thinking":{"type":"disabled"}}),
+            json!({"effort":"none"}),
+        ),
+    ] {
+        let mut body = json!({"model":"coding","messages":[],"max_tokens":4096});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let response = serve(
+            &store,
+            "entry",
+            Some("claude"),
+            None,
+            path,
+            request(path, body, "gateway-only"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let records = recorded.lock().unwrap();
+        let outbound = records.last().unwrap();
+        assert_eq!(outbound["reasoning"], expected);
+        assert_eq!(outbound["store"], false);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn claude_count_is_local_for_translated_routes_and_unknown_ids_never_fall_back() {
+    let store = crate::deck::tests::fixture();
+    let binding = HarnessBinding {
+        endpoint_id: "entry".into(),
+        model: "claude-sonnet-5".into(),
+        input_protocol: Some(Protocol::Anthropic),
+        ..Default::default()
+    };
+    for (model, status) in [
+        ("claude-sonnet-5[1m]", StatusCode::NOT_IMPLEMENTED),
+        ("claude-sonnet-missing[1M]", StatusCode::BAD_REQUEST),
+    ] {
+        let path = "v1/messages/count_tokens";
+        let response = serve(
+            &store,
+            "entry",
+            Some("claude-desktop"),
+            Some(&binding),
+            path,
+            request(path, json!({"model":model,"messages":[]}), "gateway-only"),
+        )
+        .await;
+        assert_eq!(response.status(), status);
+    }
+}
+
+#[tokio::test]
+async fn retired_copilot_models_are_unavailable_through_shared_and_client_endpoints() {
+    for (base_url, meta) in [
+        ("https://api.GitHubCopilot.com./v1", None),
+        (
+            "https://relay.example.test/v1",
+            Some(json!({"providerType":"github_copilot"})),
+        ),
+        (
+            "https://relay.example.test/v1",
+            Some(
+                json!({"authBinding":{"source":"managed_account","authProvider":"github_copilot"}}),
+            ),
+        ),
+    ] {
+        let mut store = crate::deck::tests::fixture();
+        let mut retired = store.providers["upstream"].clone();
+        retired.id = "retired".into();
+        retired.base_url = base_url.into();
+        retired.provider_meta = meta;
+        store.providers.insert(retired.id.clone(), retired);
+        let mut model = store.models["resource"].clone();
+        model.id = "retired-model".into();
+        model.provider_id = "retired".into();
+        store.models.insert(model.id.clone(), model);
+        store.endpoints.get_mut("entry").unwrap().routes.insert(
+            "retired-model".into(),
+            ModelRoute {
+                model_id: "retired-model".into(),
+                effort: String::new(),
+            },
+        );
+        let binding = HarnessBinding {
+            endpoint_id: "entry".into(),
+            model: "retired-model".into(),
+            input_protocol: Some(Protocol::OpenaiChat),
+            ..Default::default()
+        };
+        store.bindings.insert("opencode".into(), binding.clone());
+        store
+            .active_bindings
+            .insert("opencode".into(), binding.clone());
+
+        validate(&store).unwrap();
+        assert!(validate_binding(&store, "opencode", &binding, true).is_err());
+        for client in [None, Some("opencode")] {
+            let path = "v1/chat/completions";
+            let endpoint = &store.endpoints["entry"];
+            let available = aliases(&store, endpoint, Protocol::OpenaiChat, client);
+            assert!(available.iter().any(|alias| alias == "coding"));
+            assert!(!available.iter().any(|alias| alias == "retired-model"));
+            let response = serve(
+                &store,
+                "entry",
+                client,
+                client.map(|_| &binding),
+                path,
+                request(
+                    path,
+                    json!({"model":"retired-model","messages":[{"role":"user","content":"hello"}]}),
+                    "gateway-only",
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
 }
 
 #[tokio::test]

@@ -4,11 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
-#[cfg(target_os = "windows")]
-use winreg::enums::*;
-#[cfg(target_os = "windows")]
-use winreg::RegKey;
-
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupInfo {
@@ -72,36 +67,6 @@ fn get_backup_dir() -> Result<PathBuf, String> {
 }
 
 /// Delete a single environment variable
-#[cfg(target_os = "windows")]
-fn delete_single_env(conflict: &EnvConflict) -> Result<(), String> {
-    match conflict.source_type.as_str() {
-        "system" => {
-            if conflict.source_path.contains("HKEY_CURRENT_USER") {
-                let hkcu = RegKey::predef(HKEY_CURRENT_USER)
-                    .open_subkey_with_flags("Environment", KEY_ALL_ACCESS)
-                    .map_err(|e| format!("打开注册表失败: {}", e))?;
-
-                hkcu.delete_value(&conflict.var_name)
-                    .map_err(|e| format!("删除注册表项失败: {}", e))?;
-            } else if conflict.source_path.contains("HKEY_LOCAL_MACHINE") {
-                let hklm = RegKey::predef(HKEY_LOCAL_MACHINE)
-                    .open_subkey_with_flags(
-                        "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
-                        KEY_ALL_ACCESS,
-                    )
-                    .map_err(|e| format!("打开系统注册表失败 (需要管理员权限): {}", e))?;
-
-                hklm.delete_value(&conflict.var_name)
-                    .map_err(|e| format!("删除系统注册表项失败: {}", e))?;
-            }
-            Ok(())
-        }
-        "file" => Err("Windows 系统不应该有文件类型的环境变量".to_string()),
-        _ => Err(format!("未知的环境变量来源类型: {}", conflict.source_type)),
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
 fn delete_single_env(conflict: &EnvConflict) -> Result<(), String> {
     match conflict.source_type.as_str() {
         "file" => {
@@ -166,37 +131,6 @@ pub fn restore_from_backup(backup_path: String) -> Result<(), String> {
 }
 
 /// Restore a single environment variable
-#[cfg(target_os = "windows")]
-fn restore_single_env(conflict: &EnvConflict) -> Result<(), String> {
-    match conflict.source_type.as_str() {
-        "system" => {
-            if conflict.source_path.contains("HKEY_CURRENT_USER") {
-                let (hkcu, _) = RegKey::predef(HKEY_CURRENT_USER)
-                    .create_subkey("Environment")
-                    .map_err(|e| format!("打开注册表失败: {}", e))?;
-
-                hkcu.set_value(&conflict.var_name, &conflict.var_value)
-                    .map_err(|e| format!("恢复注册表项失败: {}", e))?;
-            } else if conflict.source_path.contains("HKEY_LOCAL_MACHINE") {
-                let (hklm, _) = RegKey::predef(HKEY_LOCAL_MACHINE)
-                    .create_subkey(
-                        "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment",
-                    )
-                    .map_err(|e| format!("打开系统注册表失败 (需要管理员权限): {}", e))?;
-
-                hklm.set_value(&conflict.var_name, &conflict.var_value)
-                    .map_err(|e| format!("恢复系统注册表项失败: {}", e))?;
-            }
-            Ok(())
-        }
-        _ => Err(format!(
-            "无法恢复类型为 {} 的环境变量",
-            conflict.source_type
-        )),
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
 fn restore_single_env(conflict: &EnvConflict) -> Result<(), String> {
     match conflict.source_type.as_str() {
         "file" => {

@@ -43,17 +43,27 @@ export default function EndpointsPage() {
   const { t } = useTranslation();
   const state = useResourceDraft();
   const { draft, setDraft } = state;
+  const retiredProviders = state.view?.retiredProviderIds;
   const [selectedId, setSelectedId] = useState("");
   const [revealToken, setRevealToken] = useState(false);
   const [aliasDraft, setAliasDraft] = useState("");
 
   const endpoints = useMemo(
-    () => Object.values(draft?.endpoints ?? {}),
+    () =>
+      Object.values(draft?.endpoints ?? {}).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      ),
     [draft],
   );
   const endpoint =
     (selectedId ? draft?.endpoints[selectedId] : undefined) ?? endpoints[0];
-  const models = useMemo(() => Object.values(draft?.models ?? {}), [draft]);
+  const models = useMemo(
+    () =>
+      Object.values(draft?.models ?? {}).filter(
+        (model) => !retiredProviders?.includes(model.providerId),
+      ),
+    [draft, retiredProviders],
+  );
 
   if (state.isLoading) {
     return (
@@ -127,7 +137,7 @@ export default function EndpointsPage() {
   };
 
   const addRoute = () => {
-    if (!endpoint) return;
+    if (!endpoint || !models.length) return;
     const alias = aliasDraft.trim();
     if (!alias) return;
     if (endpoint.routes[alias]) {
@@ -138,7 +148,7 @@ export default function EndpointsPage() {
       routes: {
         ...endpoint.routes,
         [alias]: {
-          modelId: models[0]?.id ?? "",
+          modelId: models[0].id,
           effort: defaultReasoningEffort(models[0]),
         },
       },
@@ -346,6 +356,14 @@ export default function EndpointsPage() {
                   <SelectValue placeholder={t("deck.selectModel")} />
                 </SelectTrigger>
                 <SelectContent>
+                  {retiredProviders?.includes(
+                    draft.models[route.modelId]?.providerId,
+                  ) && (
+                    <SelectItem value={route.modelId} disabled>
+                      {draft.models[route.modelId].name} ·{" "}
+                      {t("deck.upstreamRetired")}
+                    </SelectItem>
+                  )}
                   {models.map((m) => (
                     <SelectItem key={m.id} value={m.id}>
                       {m.name} · {m.upstreamId}
@@ -355,7 +373,7 @@ export default function EndpointsPage() {
               </Select>
               <Select
                 value={route.effort || "__provider_default__"}
-                disabled={!draft.models[route.modelId]?.reasoning.length}
+                disabled={!draft.models[route.modelId]}
                 onValueChange={(value) =>
                   patchEndpoint({
                     routes: {
@@ -416,7 +434,7 @@ export default function EndpointsPage() {
               variant="outline"
               size="sm"
               onClick={addRoute}
-              disabled={!aliasDraft.trim()}
+              disabled={!aliasDraft.trim() || !models.length}
             >
               <Plus />
               {t("deck.addRoute")}

@@ -2,6 +2,7 @@
 //!
 //! 实现 OpenAI SSE → Anthropic SSE 格式转换
 
+use super::reasoning_bridge::{encode_openrouter_reasoning_details, openrouter_reasoning_text};
 use crate::proxy::sse::{strip_sse_field, take_sse_block};
 use bytes::Bytes;
 use futures::stream::{Stream, StreamExt};
@@ -34,10 +35,47 @@ struct Delta {
     #[serde(default)]
     content: Option<String>,
     // OpenRouter/Kimi/其它 使用 reasoning，DeepSeek 使用 reasoning_content
-    #[serde(default, alias = "reasoning_content")]
+    #[serde(default)]
     reasoning: Option<String>,
     #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning_details: Option<Vec<Value>>,
+    #[serde(default)]
     tool_calls: Option<Vec<DeltaToolCall>>,
+}
+
+fn accumulate_reasoning_details(accumulated: &mut Vec<Value>, delta: Vec<Value>) {
+    for detail in delta {
+        let Some(fields) = detail.as_object() else {
+            continue;
+        };
+        let index = detail.get("index").and_then(Value::as_u64);
+        let prior = index.and_then(|index| {
+            accumulated.iter_mut().find(|entry| {
+                entry.get("index").and_then(Value::as_u64) == Some(index)
+                    && entry.get("type") == detail.get("type")
+            })
+        });
+        if let Some(prior) = prior.and_then(Value::as_object_mut) {
+            for (key, value) in fields {
+                if value.is_null() {
+                    continue;
+                }
+                if matches!(key.as_str(), "text" | "summary" | "data") {
+                    if let Some(Value::String(previous)) = prior.get_mut(key) {
+                        if let Some(forward) = value.as_str() {
+                            previous.push_str(forward);
+                            continue;
+                        }
+                    }
+                }
+                prior.insert(key.clone(), value.clone());
+            }
+        } else {
+            accumulated.push(detail);
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -91,7 +129,7 @@ struct ToolBlockState {
     name: String,
     started: bool,
     pending_args: String,
-    /// 连续空白字符计数 — 用于检测 Copilot 无限换行 bug
+    /// 连续空白字符计数，用于检测上游无限输出空白字符。
     /// 当 function call 参数中的连续空白字符达到阈值时，强制终止流
     consecutive_whitespace: usize,
     /// 是否已因无限空白 bug 被中止
@@ -168,6 +206,7 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
         let mut latest_usage: Option<Value> = None;
         let mut current_non_tool_block_type: Option<&'static str> = None;
         let mut current_non_tool_block_index: Option<u32> = None;
+        let mut reasoning_details = Vec::new();
         let mut tool_blocks_by_index: HashMap<usize, ToolBlockState> = HashMap::new();
         let mut open_tool_block_indices: HashSet<u32> = HashSet::new();
 
@@ -225,7 +264,7 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
                                         }
                                     }
 
-                                    if let Some(choice) = chunk.choices.first() {
+                                    if let Some(choice) = chunk.choices.into_iter().next() {
                                         if !has_sent_message_start {
                                             // Build usage with cache tokens if available from first chunk
                                             let mut start_usage = json!({
@@ -272,12 +311,16 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
                                         // 导致单个 chunk 内 text/thinking 块被反复关闭重开，正文碎片化。
                                         // 非流式路径 openai_to_anthropic 已对 reasoning_content 做同样的空值过滤，
                                         // 此处与之保持一致（也与下方 content 分支的 !content.is_empty() 对称）。
-                                        if let Some(reasoning) = choice
-                                            .delta
-                                            .reasoning
-                                            .as_ref()
-                                            .filter(|r| !r.is_empty())
-                                        {
+                                        let details = choice.delta.reasoning_details.unwrap_or_default();
+                                        let visible = openrouter_reasoning_text(&details);
+                                        accumulate_reasoning_details(&mut reasoning_details, details);
+                                        let reasoning = if visible.is_empty() {
+                                            choice.delta.reasoning.as_deref().filter(|text| !text.is_empty())
+                                                .or_else(|| choice.delta.reasoning_content.as_deref().filter(|text| !text.is_empty()))
+                                        } else {
+                                            Some(visible.as_str())
+                                        };
+                                        if let Some(reasoning) = reasoning {
                                             if current_non_tool_block_type != Some("thinking") {
                                                 if let Some(index) = current_non_tool_block_index.take() {
                                                     let event = json!({
@@ -317,6 +360,30 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
                                                 let sse_data = format!("event: content_block_delta\ndata: {}\n\n",
                                                     serde_json::to_string(&event).unwrap_or_default());
                                                 yield Ok(Bytes::from(sse_data));
+                                            }
+                                        }
+
+                                        let reasoning_finished = choice.finish_reason.is_some()
+                                            || choice.delta.content.as_ref().is_some_and(|text| !text.is_empty())
+                                            || choice.delta.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty());
+                                        if reasoning_finished {
+                                            if let Some(encoded) = encode_openrouter_reasoning_details(&reasoning_details) {
+                                                if let Some(index) = current_non_tool_block_index.filter(|_| current_non_tool_block_type == Some("thinking")) {
+                                                    let event = json!({"type":"content_block_delta","index":index,"delta":{"type":"signature_delta","signature":encoded}});
+                                                    yield Ok(Bytes::from(format!("event: content_block_delta\ndata: {event}\n\n")));
+                                                } else {
+                                                    if let Some(previous) = current_non_tool_block_index.take() {
+                                                        let stop = json!({"type":"content_block_stop","index":previous});
+                                                        yield Ok(Bytes::from(format!("event: content_block_stop\ndata: {stop}\n\n")));
+                                                        current_non_tool_block_type = None;
+                                                    }
+                                                    let index = next_content_index;
+                                                    next_content_index += 1;
+                                                    let start = json!({"type":"content_block_start","index":index,"content_block":{"type":"redacted_thinking","data":encoded}});
+                                                    let stop = json!({"type":"content_block_stop","index":index});
+                                                    yield Ok(Bytes::from(format!("event: content_block_start\ndata: {start}\n\nevent: content_block_stop\ndata: {stop}\n\n")));
+                                                }
+                                                reasoning_details.clear();
                                             }
                                         }
 
@@ -449,7 +516,7 @@ pub fn create_anthropic_sse_stream<E: std::error::Error + Send + 'static>(
                                                             }
                                                             if state.consecutive_whitespace >= INFINITE_WHITESPACE_THRESHOLD {
                                                                 log::warn!(
-                                                                    "[Copilot] 检测到无限空白 bug (tool: {}), 中止此 tool call 流",
+                                                                    "工具 {} 的参数流持续输出空白字符，已中止",
                                                                     state.name
                                                                 );
                                                                 state.aborted = true;
@@ -756,6 +823,48 @@ mod tests {
 
     fn event_type(event: &Value) -> Option<&str> {
         event.get("type").and_then(|v| v.as_str())
+    }
+
+    #[tokio::test]
+    async fn openrouter_structured_reasoning_streams_and_replays_visible_and_opaque_details() {
+        let input = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning\":\"duplicate\",\"reasoning_content\":\"also duplicate\",\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"First \",\"index\":0}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.summary\",\"summary\":\"thought\",\"index\":0},{\"type\":\"reasoning.encrypted\",\"data\":\"opaque\",\"index\":1}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let events = collect_anthropic_events(input).await;
+        assert_eq!(
+            collect_delta_text(&events, "thinking_delta", "/delta/thinking"),
+            "First thought"
+        );
+        assert_eq!(
+            collect_delta_text(&events, "text_delta", "/delta/text"),
+            "Answer"
+        );
+        let signature = collect_delta_text(&events, "signature_delta", "/delta/signature");
+        let block = json!({"type":"thinking","thinking":"First thought","signature":signature});
+        let details =
+            super::super::reasoning_bridge::openrouter_reasoning_details_from_block(&block)
+                .unwrap();
+        assert_eq!(
+            details,
+            [
+                json!({"index":0,"type":"reasoning.summary","summary":"First thought"}),
+                json!({"index":1,"type":"reasoning.encrypted","data":"opaque"}),
+            ]
+        );
+        let provider = crate::provider::Provider::with_id(
+            "router".into(),
+            "OpenRouter".into(),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://openrouter.ai/api/v1"}}),
+            None,
+        );
+        let replay = super::super::transform::anthropic_to_openai_for(
+            json!({"model":"anthropic/claude-sonnet-5","messages":[{"role":"assistant","content":[block,{"type":"text","text":"Answer"}]}]}),
+            false, Some(&provider),
+        ).unwrap();
+        assert_eq!(replay["messages"][0]["reasoning_details"], json!(details));
     }
 
     /// 收集某一类 content_block_delta 的文本字段并拼接，用于断言流式增量的最终内容。

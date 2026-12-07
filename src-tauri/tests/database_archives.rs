@@ -62,12 +62,7 @@ fn export_sql_returns_error_for_invalid_path() {
 
     let state = create_test_state().expect("create test state");
 
-    // Try to export to an invalid path (nonexistent parent or invalid name on Windows)
-    let invalid_parent = if cfg!(windows) {
-        std::env::temp_dir().join("cc-switch-test-invalid<>dir")
-    } else {
-        PathBuf::from("/nonexistent/directory")
-    };
+    let invalid_parent = PathBuf::from("/nonexistent/directory");
     let invalid_path = invalid_parent.join("export.sql");
     let err = state
         .db

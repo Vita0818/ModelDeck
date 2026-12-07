@@ -14,14 +14,7 @@ pub const CC_SWITCH_CODEX_MODEL_PROVIDER_ID: &str = "custom";
 
 pub const CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME: &str = "cc-switch-model-catalog.json";
 
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
-// Generating a ProxyChat catalog only needs one stable Codex model template per
-// process. Without this cache every provider switch/takeover can start the
-// Codex CLI again, which is especially expensive for npm-installed `codex.cmd`
-// on Windows. Tests deliberately bypass the global cache because they isolate
-// CODEX_HOME and seed different model templates.
+// Cache the native CLI model template for the process. Tests use isolated configs.
 #[cfg(not(test))]
 static CODEX_MODEL_CATALOG_TEMPLATE_CACHE: OnceCell<Value> = OnceCell::new();
 
@@ -683,12 +676,8 @@ fn load_codex_model_template_from_cache() -> Result<Option<Value>, AppError> {
 
 /// Fixed candidates for locating the `codex` CLI when it is not on the process
 /// PATH (common in GUI apps launched outside a terminal).
-const CODEX_CLI_FIXED_CANDIDATES: &[&str] = &[
-    "codex",                                // PATH (all platforms)
-    "/opt/homebrew/bin/codex",              // macOS Apple Silicon Homebrew
-    "/usr/local/bin/codex",                 // macOS Intel Homebrew / Linux
-    "/home/linuxbrew/.linuxbrew/bin/codex", // Linux Homebrew
-];
+const CODEX_CLI_FIXED_CANDIDATES: &[&str] =
+    &["codex", "/opt/homebrew/bin/codex", "/usr/local/bin/codex"];
 
 fn push_codex_cli_candidate(
     candidates: &mut Vec<PathBuf>,
@@ -815,16 +804,6 @@ fn push_env_codex_cli_candidates(candidates: &mut Vec<PathBuf>, seen: &mut HashS
             &["installation", "bin", "codex"],
         );
     }
-
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            let npm_dir = PathBuf::from(appdata).join("npm");
-            for name in ["codex.cmd", "codex.exe", "codex"] {
-                push_existing_codex_cli_candidate(candidates, seen, npm_dir.join(name));
-            }
-        }
-    }
 }
 
 fn codex_cli_candidates() -> Vec<PathBuf> {
@@ -846,15 +825,6 @@ fn codex_bundled_models_command(candidate: &Path) -> Command {
     command
         .args(["debug", "models", "--bundled"])
         .stdin(Stdio::null());
-
-    // A release build uses the Windows GUI subsystem, so a console child that
-    // is created without this flag gets its own transient console window. npm
-    // installs Codex as `codex.cmd`, which Windows launches through cmd.exe.
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
 
     command
 }
@@ -1201,6 +1171,21 @@ fn codex_model_catalog_from_settings(
     )))
 }
 
+pub(crate) fn is_generated_codex_catalog_reference(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .is_some_and(|name| name == CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME)
+}
+
+fn codex_catalog_reference(path: &Path) -> Result<String, AppError> {
+    // Codex can load a profile from a different directory than the one ModelDeck writes.
+    std::path::absolute(path)
+        .map_err(|err| AppError::io(path, err))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| AppError::Config("Codex model catalog path must be valid UTF-8".into()))
+}
+
 fn set_codex_model_catalog_json_field(
     config_text: &str,
     catalog_path: Option<&Path>,
@@ -1209,38 +1194,16 @@ fn set_codex_model_catalog_json_field(
         .parse::<DocumentMut>()
         .map_err(|e| AppError::Message(format!("Invalid Codex config.toml: {e}")))?;
 
+    let existing = doc.get("model_catalog_json").and_then(|item| item.as_str());
+    let managed = existing.is_some_and(is_generated_codex_catalog_reference);
     match catalog_path {
-        Some(_) => {
-            // Only claim the pointer when it is absent or already cc-switch-owned.
-            // A user-managed external catalog file (custom filename or path) is
-            // left untouched, mirroring the None arm's ownership rule that
-            // `resolve_cc_switch_catalog_path` relies on.
-            let is_cc_switch_owned = doc
-                .get("model_catalog_json")
-                .and_then(|item| item.as_str())
-                .map(|path| {
-                    Path::new(path).file_name().and_then(|name| name.to_str())
-                        == Some(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME)
-                })
-                .unwrap_or(true);
-            if is_cc_switch_owned {
-                doc["model_catalog_json"] =
-                    toml_edit::value(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME);
-            }
+        Some(path) if existing.is_none() || managed => {
+            doc["model_catalog_json"] = toml_edit::value(codex_catalog_reference(path)?);
         }
-        None => {
-            let should_remove = doc
-                .get("model_catalog_json")
-                .and_then(|item| item.as_str())
-                .map(|path| {
-                    Path::new(path).file_name().and_then(|name| name.to_str())
-                        == Some(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME)
-                })
-                .unwrap_or(false);
-            if should_remove {
-                doc.as_table_mut().remove("model_catalog_json");
-            }
+        None if managed => {
+            doc.as_table_mut().remove("model_catalog_json");
         }
+        _ => {}
     }
 
     Ok(doc.to_string())
@@ -4159,21 +4122,25 @@ wire_api = "responses"
     }
 
     #[test]
-    fn model_catalog_json_field_writes_relative_filename() {
+    fn model_catalog_json_field_writes_absolute_path_at_top_level() {
         let input = r#"model_provider = "any"
 
 [model_providers.any]
 name = "any"
 "#;
-        let catalog_path = Path::new("/tmp/cc-switch-model-catalog.json");
+        let dir = tempfile::tempdir().unwrap();
+        let catalog_path = dir
+            .path()
+            .join("Codex profiles")
+            .join(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME);
 
-        let result = set_codex_model_catalog_json_field(input, Some(catalog_path)).unwrap();
+        let result = set_codex_model_catalog_json_field(input, Some(&catalog_path)).unwrap();
         let parsed: toml::Value = toml::from_str(&result).unwrap();
         assert_eq!(
             parsed
                 .get("model_catalog_json")
                 .and_then(|value| value.as_str()),
-            Some(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME)
+            catalog_path.to_str()
         );
         assert!(
             parsed
@@ -4543,51 +4510,27 @@ web_search = "disabled"
     }
 
     #[test]
-    #[cfg(target_os = "windows")]
-    fn set_catalog_json_field_writes_filename_ignoring_unc_path() {
+    fn set_catalog_json_field_upgrades_a_generated_relative_reference() {
         let input = r#"model_provider = "custom"
 model = "glm-5"
+model_catalog_json = "cc-switch-model-catalog.json"
 "#;
-        // Simulate a WSL UNC path as cc-switch would see it on Windows;
-        // the function now writes just the relative filename.
-        let unc_path =
-            Path::new(r"\\wsl.localhost\Ubuntu\home\user\.codex\cc-switch-model-catalog.json");
+        let configured_path =
+            Path::new("codex-profile").join(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME);
+        let expected = std::env::current_dir().unwrap().join(&configured_path);
 
-        let result = set_codex_model_catalog_json_field(input, Some(unc_path)).unwrap();
-        let parsed: toml::Value = toml::from_str(&result).unwrap();
-
-        let written_path = parsed
-            .get("model_catalog_json")
-            .and_then(|v| v.as_str())
-            .expect("model_catalog_json should be set");
-        assert_eq!(
-            written_path, CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME,
-            "should write only the relative filename, not the UNC path"
-        );
-    }
-
-    #[test]
-    fn set_catalog_json_field_writes_filename_for_any_path() {
-        let input = r#"model_provider = "custom"
-model = "glm-5"
-"#;
-        let regular_path = Path::new("/home/user/.codex/cc-switch-model-catalog.json");
-
-        let result = set_codex_model_catalog_json_field(input, Some(regular_path)).unwrap();
+        let result = set_codex_model_catalog_json_field(input, Some(&configured_path)).unwrap();
         let parsed: toml::Value = toml::from_str(&result).unwrap();
 
         assert_eq!(
             parsed.get("model_catalog_json").and_then(|v| v.as_str()),
-            Some(CC_SWITCH_CODEX_MODEL_CATALOG_FILENAME),
-            "should write only the relative filename, not the full path"
+            expected.to_str()
         );
     }
 
     #[test]
     fn set_catalog_json_none_removes_cc_switch_owned_by_filename() {
-        // After the WSL fix, TOML may contain a Linux-style path.
-        // The None arm must still remove it (file_name match catches any format).
-        let input = r#"model_catalog_json = "/home/user/.codex/cc-switch-model-catalog.json"
+        let input = r#"model_catalog_json = "/Users/tester/.codex/cc-switch-model-catalog.json"
 "#;
         let result = set_codex_model_catalog_json_field(input, None).unwrap();
         let parsed: toml::Value = toml::from_str(&result).unwrap();

@@ -5,6 +5,7 @@ import {
   Grid2x2Check,
   Monitor,
   Network,
+  Package,
   Settings,
   Terminal,
 } from "lucide-react";
@@ -139,6 +140,12 @@ export function Sidebar({
         })}
 
         <SectionLabel>{t("nav.clients")}</SectionLabel>
+        <Item
+          active={route.kind === "harnesses"}
+          icon={<Package className="size-[17px]" />}
+          label={t("harnessManager.title")}
+          onClick={() => onNavigate({ kind: "harnesses" })}
+        />
         {clients.map((client) => {
           const target: Route = { kind: "client", client: client.id };
           return (

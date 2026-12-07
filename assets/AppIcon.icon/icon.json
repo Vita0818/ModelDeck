@@ -1,0 +1,5 @@
+{
+  "fill": { "automatic-gradient": "display-p3:0.08,0.14,0.25,1" },
+  "groups": [{ "layers": [{ "image-name": "Artwork.png", "glass": false }] }],
+  "supported-platforms": { "squares": ["macOS"] }
+}

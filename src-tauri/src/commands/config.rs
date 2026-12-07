@@ -15,7 +15,6 @@ fn client_directory(client: &str) -> Result<PathBuf, String> {
         "opencode" => crate::opencode_config::get_opencode_dir(),
         "hermes" => crate::hermes_config::get_hermes_dir(),
         "claude-desktop" => crate::claude_desktop_config::get_config_library_path()
-            .map_err(|e| e.to_string())?
             .parent()
             .unwrap()
             .to_path_buf(),

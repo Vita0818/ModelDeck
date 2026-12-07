@@ -10,10 +10,9 @@ mod deck;
 mod deeplink;
 mod error;
 mod grok_config;
+mod harnesses;
 pub mod hermes_config;
 mod init_status;
-#[cfg(target_os = "linux")]
-mod linux_fix;
 mod model_capabilities;
 mod model_clients;
 mod opencode_config;
@@ -45,15 +44,14 @@ pub use store::AppState;
 use std::{
     fmt,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         Arc,
     },
 };
 #[cfg(target_os = "macos")]
 use tauri::image::Image;
 use tauri::{Emitter, Manager, RunEvent};
-#[cfg(any(target_os = "windows", target_os = "linux"))]
-use tauri_plugin_deep_link::DeepLinkExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_window_state::{AppHandleExt, StateFlags};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -71,21 +69,177 @@ fn classify_exit_request(code: Option<i32>) -> ExitRequestAction {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ExitFlow {
+    Prevent,
+    RestoreAndExit,
+    Allow,
+}
+
+#[derive(Default)]
+struct ExitCoordinator {
+    // 0: running, 1: restoring before quit, 2: safe to exit, 3: restarting.
+    phase: AtomicU8,
+}
+
+impl ExitCoordinator {
+    fn request(&self, action: ExitRequestAction) -> ExitFlow {
+        loop {
+            match self.phase.load(Ordering::Acquire) {
+                1 => return ExitFlow::Prevent,
+                2 => return ExitFlow::Allow,
+                3 => {
+                    return if action == ExitRequestAction::DeferToTauriRestart {
+                        ExitFlow::Allow
+                    } else {
+                        ExitFlow::Prevent
+                    }
+                }
+                _ => {}
+            }
+            let next = match action {
+                ExitRequestAction::PreventSystemExit => return ExitFlow::Prevent,
+                ExitRequestAction::DeferToTauriRestart => 3,
+                ExitRequestAction::CleanupAndExit => 1,
+            };
+            if self
+                .phase
+                .compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return if next == 1 {
+                    ExitFlow::RestoreAndExit
+                } else {
+                    ExitFlow::Allow
+                };
+            }
+        }
+    }
+
+    fn ensure_running(&self) -> Result<(), String> {
+        if self.phase.load(Ordering::Acquire) == 0 {
+            Ok(())
+        } else {
+            Err(
+                "ModelDeck is exiting or restarting; wait before changing client connections"
+                    .into(),
+            )
+        }
+    }
+
+    fn reserve_restart(&self) -> Result<(), String> {
+        self.phase
+            .compare_exchange(0, 3, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| "ModelDeck is already exiting or restarting".into())
+    }
+
+    fn cancel(&self) {
+        self.phase.store(0, Ordering::Release);
+    }
+    fn complete(&self) {
+        self.phase.store(2, Ordering::Release);
+    }
+
+    fn needs_final_restore(&self) -> bool {
+        !matches!(self.phase.load(Ordering::Acquire), 2 | 3)
+    }
+}
+
+static EXIT_COORDINATOR: ExitCoordinator = ExitCoordinator {
+    phase: AtomicU8::new(0),
+};
+
+pub(crate) fn ensure_app_running() -> Result<(), String> {
+    EXIT_COORDINATOR.ensure_running()
+}
+pub(crate) fn begin_restart() -> Result<(), String> {
+    EXIT_COORDINATOR.reserve_restart()
+}
+
+pub(crate) fn report_exit_failure(app: &tauri::AppHandle, error: &str) {
+    tray::show_main_window(app);
+    let language = settings::get_settings()
+        .language
+        .or_else(sys_locale::get_locale)
+        .unwrap_or_else(|| "en".into())
+        .to_lowercase()
+        .replace('_', "-");
+    let (title, message) = if language.starts_with("zh-tw")
+        || language.starts_with("zh-hk")
+        || language.contains("hant")
+    {
+        (
+            "尚未退出 ModelDeck",
+            "無法完成用戶端原生設定還原。ModelDeck 保持執行，請處理以下問題後再退出。",
+        )
+    } else if language.starts_with("zh") {
+        (
+            "尚未退出 ModelDeck",
+            "无法完成客户端原生配置恢复。ModelDeck 保持运行，请处理以下问题后再退出。",
+        )
+    } else if language.starts_with("ja") {
+        ("ModelDeck は終了していません", "クライアントの設定を復元できませんでした。ModelDeck は実行を継続します。以下の問題を解決してから終了してください。")
+    } else {
+        ("ModelDeck has not quit", "Native client configuration could not be restored. ModelDeck is still running. Resolve the issue below and quit again.")
+    };
+    app.dialog()
+        .message(format!("{message}\n\n{error}"))
+        .title(title)
+        .kind(MessageDialogKind::Error)
+        .show(|_| {});
+}
+
 #[tauri::command]
 async fn update_tray_menu(app: tauri::AppHandle) -> Result<bool, String> {
     tray::refresh_tray_menu(&app);
     Ok(true)
 }
 
-pub async fn cleanup_before_exit(app: &tauri::AppHandle) {
+pub async fn cleanup_before_exit(app: &tauri::AppHandle) -> Result<(), String> {
     if let Some(state) = app.try_state::<AppState>() {
-        if let Err(error) = state.proxy_service.stop_for_exit().await {
-            log::warn!("Cannot stop the ModelDeck gateway: {error}");
-        }
+        restore_before_gateway_shutdown(&state).await?;
     }
+    Ok(())
+}
+
+pub(crate) async fn restore_before_gateway_shutdown(state: &AppState) -> Result<(), String> {
+    state.proxy_service.wait_for_transition().await;
+    tauri::async_runtime::spawn_blocking(deck::restore_active_for_exit)
+        .await
+        .map_err(|error| format!("Client restoration failed: {error}"))??;
+    state.proxy_service.stop_for_exit().await
+}
+
+pub async fn cleanup_before_restart(app: &tauri::AppHandle) -> Result<(), String> {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.proxy_service.wait_for_transition().await;
+        tauri::async_runtime::spawn_blocking(deck::wait_for_native_transition)
+            .await
+            .map_err(|error| format!("Client configuration update failed: {error}"))??;
+        state.proxy_service.stop_for_exit().await?;
+    }
+    Ok(())
+}
+
+pub(crate) fn cancel_restart() {
+    EXIT_COORDINATOR.cancel();
 }
 
 pub fn run() {
+    let mut verify_install = false;
+    let mut launch_bindings = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--verify-installed" {
+            verify_install = true;
+        } else if let Some(client) = arg
+            .to_str()
+            .and_then(|arg| arg.strip_prefix("--apply-saved-binding="))
+            .filter(|client| deck::CLIENTS.contains(client))
+        {
+            launch_bindings.push(client.to_owned());
+        }
+    }
     panic_hook::setup_panic_hook();
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -112,8 +266,6 @@ pub fn run() {
                     && app.tray_by_id(tray::TRAY_ID).is_some()
                 {
                     let _ = window.hide();
-                    #[cfg(target_os = "windows")]
-                    let _ = window.set_skip_taskbar(true);
                     #[cfg(target_os = "macos")]
                     tray::apply_tray_policy(app, false);
                 } else {
@@ -121,8 +273,10 @@ pub fn run() {
                 }
             }
         })
-        .setup(|app| {
+        .setup(move |app| {
             app_store::refresh_app_config_dir_override(app.handle());
+            #[cfg(target_os = "macos")]
+            tray::install_application_menu(app.handle())?;
             panic_hook::init_app_config_dir(config::get_app_config_dir());
             let log_dir = panic_hook::get_log_dir();
             std::fs::create_dir_all(&log_dir)?;
@@ -163,7 +317,12 @@ pub fn run() {
                 } else {
                     None
                 };
-                let db = Arc::new(Database::init()?);
+                let db = Arc::new(if verify_install {
+                    log::info!("Installation verification: using an in-memory database snapshot");
+                    Database::verification_snapshot(&db_path)?
+                } else {
+                    Database::init()?
+                });
                 if let Some(legacy) = legacy {
                     db.migrate_from_json(&legacy)?;
                     init_status::set_migration_success();
@@ -203,16 +362,13 @@ pub fn run() {
                 if let Some(image) = macos_tray_icon() {
                     icon = icon.icon(image).icon_as_template(true);
                 }
-                #[cfg(not(target_os = "macos"))]
-                if let Some(image) = app.default_window_icon() {
-                    icon = icon.icon(image.clone());
-                }
                 icon.build(app)?;
             }
             if !settings::get_settings().silent_startup {
                 tray::show_main_window(app.handle());
             }
             let startup = state.clone();
+            let startup_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let manually_enabled = startup
                     .db
@@ -220,12 +376,45 @@ pub fn run() {
                     .await
                     .map(|config| config.proxy_enabled)
                     .unwrap_or(false);
-                if manually_enabled || deck::needs_gateway() || model_clients::needs_gateway() {
-                    if let Err(error) = startup.proxy_service.start().await {
+                if verify_install
+                    || manually_enabled
+                    || deck::needs_gateway()
+                    || model_clients::needs_gateway()
+                {
+                    if let Err(error) = startup
+                        .proxy_service
+                        .start_with_persistence(!verify_install)
+                        .await
+                    {
                         log::warn!("Gateway startup: {error}");
                     }
                 }
+                if !verify_install {
+                    for client in launch_bindings {
+                        let result = async {
+                            let revision = deck::read_store()?.revision;
+                            deck::apply_deck_binding(
+                                client.clone(),
+                                revision,
+                                startup_app.state::<AppState>(),
+                                startup_app.clone(),
+                            )
+                            .await?;
+                            Ok::<_, String>(())
+                        }
+                        .await;
+                        match result {
+                            Ok(()) => log::info!("Applied saved connection at startup: {client}"),
+                            Err(error) => {
+                                log::warn!("Could not apply saved connection for {client}: {error}")
+                            }
+                        }
+                    }
+                }
             });
+            if verify_install {
+                return Ok(());
+            }
             tauri::async_runtime::spawn(async move {
                 loop {
                     let db = db.clone();
@@ -244,10 +433,6 @@ pub fn run() {
                     tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                 }
             });
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
-            if let Err(error) = app.deep_link().register_all() {
-                log::warn!("Deep link registration: {error}");
-            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -255,6 +440,10 @@ pub fn run() {
             deck::save_deck,
             deck::apply_deck_binding,
             deck::reset_deck_binding,
+            harnesses::list_harnesses,
+            harnesses::check_harness_updates,
+            harnesses::start_harness_action,
+            harnesses::get_harness_jobs,
             update_tray_menu,
             commands::get_settings,
             commands::save_settings,
@@ -330,27 +519,60 @@ pub fn run() {
     let app = builder
         .build(tauri::generate_context!())
         .expect("Cannot initialize ModelDeck");
-    let quitting = AtomicBool::new(false);
     app.run(move |app, event| match event {
         RunEvent::ExitRequested { code, api, .. } => {
-            match classify_exit_request(code) {
-                ExitRequestAction::PreventSystemExit => {
+            match EXIT_COORDINATOR.request(classify_exit_request(code)) {
+                ExitFlow::Prevent => {
                     api.prevent_exit();
                     return;
                 }
-                ExitRequestAction::DeferToTauriRestart => return,
-                ExitRequestAction::CleanupAndExit => {}
-            }
-            if quitting.swap(true, Ordering::SeqCst) {
-                return;
+                ExitFlow::Allow => return,
+                ExitFlow::RestoreAndExit => {}
             }
             api.prevent_exit();
             save_window_state_before_exit(app);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                cleanup_before_exit(&app).await;
-                app.exit(0);
+                let result = if verify_install {
+                    cleanup_before_restart(&app).await
+                } else {
+                    cleanup_before_exit(&app).await
+                };
+                match result {
+                    Ok(()) => {
+                        EXIT_COORDINATOR.complete();
+                        app.exit(0);
+                    }
+                    Err(error) => {
+                        EXIT_COORDINATOR.cancel();
+                        log::warn!("ModelDeck quit canceled: {error}");
+                        tray::refresh_tray_menu(&app);
+                        report_exit_failure(&app, &error);
+                    }
+                }
             });
+        }
+        RunEvent::Exit => {
+            // Native system termination can bypass ExitRequested. Restore
+            // synchronously while the process still owns its runtime/data.
+            // Unlike a requested quit, this late callback cannot cancel exit.
+            if !verify_install
+                && EXIT_COORDINATOR.needs_final_restore()
+                && app.try_state::<AppState>().is_some()
+            {
+                // Freeze pending connection mutations before taking the store
+                // lock, just as the cancelable quit path does.
+                let _ = EXIT_COORDINATOR.request(ExitRequestAction::CleanupAndExit);
+                if let Some(state) = app.try_state::<AppState>() {
+                    futures::executor::block_on(state.proxy_service.wait_for_transition());
+                }
+                match deck::restore_active_for_exit() {
+                    Ok(()) => EXIT_COORDINATOR.complete(),
+                    Err(error) => log::error!(
+                        "Native termination could not restore client configuration: {error}"
+                    ),
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => tray::show_main_window(app),
@@ -523,17 +745,9 @@ fn handle_deeplink_url(
 
             if focus_main_window {
                 if let Some(window) = app.get_webview_window("main") {
-                    #[cfg(target_os = "windows")]
-                    {
-                        let _ = window.set_skip_taskbar(false);
-                    }
                     let _ = window.unminimize();
                     let _ = window.show();
                     let _ = window.set_focus();
-                    #[cfg(target_os = "linux")]
-                    {
-                        linux_fix::nudge_main_window(window.clone());
-                    }
                     log::info!("✓ Window shown and focused");
                 }
             }
@@ -585,7 +799,8 @@ pub fn save_window_state_before_exit(app_handle: &tauri::AppHandle) {
 mod tests {
     use super::{
         classify_exit_request, redact_url_for_log, redact_url_for_log_with_secrets,
-        redact_url_origin_for_log, runtime_log_level_allows, ExitRequestAction,
+        redact_url_origin_for_log, runtime_log_level_allows, ExitCoordinator, ExitFlow,
+        ExitRequestAction,
     };
 
     #[test]
@@ -695,5 +910,74 @@ mod tests {
             classify_exit_request(Some(1)),
             ExitRequestAction::CleanupAndExit
         );
+    }
+
+    #[test]
+    fn repeated_quit_cannot_bypass_pending_restoration() {
+        let exit = ExitCoordinator::default();
+        assert_eq!(
+            exit.request(ExitRequestAction::CleanupAndExit),
+            ExitFlow::RestoreAndExit
+        );
+        assert!(exit.ensure_running().is_err());
+        assert_eq!(
+            exit.request(ExitRequestAction::CleanupAndExit),
+            ExitFlow::Prevent
+        );
+        assert_eq!(
+            exit.request(ExitRequestAction::PreventSystemExit),
+            ExitFlow::Prevent
+        );
+        exit.complete();
+        assert_eq!(
+            exit.request(ExitRequestAction::CleanupAndExit),
+            ExitFlow::Allow
+        );
+        assert!(!exit.needs_final_restore());
+    }
+
+    #[test]
+    fn failed_restoration_can_be_retried_and_reenables_connection_changes() {
+        let exit = ExitCoordinator::default();
+        assert_eq!(
+            exit.request(ExitRequestAction::CleanupAndExit),
+            ExitFlow::RestoreAndExit
+        );
+        exit.cancel();
+        assert!(exit.ensure_running().is_ok());
+        assert_eq!(
+            exit.request(ExitRequestAction::CleanupAndExit),
+            ExitFlow::RestoreAndExit
+        );
+    }
+
+    #[test]
+    fn restart_reservation_retains_connections_and_serializes_against_quit() {
+        let exit = ExitCoordinator::default();
+        exit.reserve_restart().unwrap();
+        assert!(exit.ensure_running().is_err());
+        assert!(exit.reserve_restart().is_err());
+        assert_eq!(
+            exit.request(ExitRequestAction::CleanupAndExit),
+            ExitFlow::Prevent
+        );
+        assert_eq!(
+            exit.request(ExitRequestAction::DeferToTauriRestart),
+            ExitFlow::Allow
+        );
+        assert!(!exit.needs_final_restore());
+        exit.cancel();
+        assert!(exit.ensure_running().is_ok());
+        assert!(exit.needs_final_restore());
+    }
+
+    #[test]
+    fn runtime_restart_event_marks_termination_as_restart() {
+        let exit = ExitCoordinator::default();
+        assert_eq!(
+            exit.request(ExitRequestAction::DeferToTauriRestart),
+            ExitFlow::Allow
+        );
+        assert!(!exit.needs_final_restore());
     }
 }

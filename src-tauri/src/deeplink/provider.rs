@@ -397,7 +397,7 @@ fn build_opencode_settings(request: &DeepLinkImportRequest) -> serde_json::Value
 ///
 /// Hermes' `custom_providers:` entries use `base_url` / `api_key` / `api_mode`
 /// (see `_VALID_CUSTOM_PROVIDER_FIELDS` in upstream `hermes_cli/config.py`).
-/// Emitting camelCase here — as the OpenClaw path does — would poison the
+/// Emitting camelCase here would poison the
 /// YAML with unknown root fields the Hermes runtime ignores.
 ///
 /// `api_mode` is always written explicitly. Deeplinks have no field to carry
@@ -497,7 +497,7 @@ pub fn parse_and_merge_config(
         "gemini" => merge_gemini_config(&mut merged, &config_value)?,
         "grokbuild" => merge_grokbuild_config(&mut merged, &config_value)?,
         // Additive mode apps use JSON config directly; pass through as-is
-        "openclaw" | "opencode" | "hermes" => {
+        "opencode" | "hermes" => {
             merge_additive_config(&mut merged, &config_value)?;
         }
         "" => {
@@ -745,7 +745,7 @@ fn merge_grokbuild_config(
     Ok(())
 }
 
-/// Merge configuration for additive mode apps (OpenClaw, OpenCode)
+/// Merge configuration for additive mode apps.
 ///
 /// These apps use JSON config directly, so we only extract common fields
 /// (api_key, endpoint, model) from the config if not already set in URL params.

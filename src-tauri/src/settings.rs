@@ -36,16 +36,6 @@ pub struct VisibleApps {
     pub cursor_agent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub muse: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dsh: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub copilot: Option<bool>,
-    #[serde(
-        rename = "copilot-desktop",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub copilot_desktop: Option<bool>,
     #[serde(default = "default_true")]
     pub claude: bool,
     #[serde(
@@ -80,9 +70,6 @@ impl Default for VisibleApps {
             cursor: Some(true),
             cursor_agent: Some(true),
             muse: Some(true),
-            dsh: Some(true),
-            copilot: Some(true),
-            copilot_desktop: Some(true),
             claude: true,
             claude_desktop: true,
             codex: true,
@@ -123,9 +110,6 @@ impl VisibleApps {
             "cursor" => self.cursor.unwrap_or(true),
             "cursor-agent" => self.cursor_agent.unwrap_or(true),
             "muse" => self.muse.unwrap_or(true),
-            "dsh" => self.dsh.unwrap_or(true),
-            "copilot" => self.copilot.unwrap_or(true),
-            "copilot-desktop" => self.copilot_desktop.unwrap_or(true),
             _ => false,
         }
     }
@@ -398,8 +382,6 @@ pub struct AppSettings {
     pub show_in_tray: bool,
     #[serde(default = "default_minimize_to_tray_on_close")]
     pub minimize_to_tray_on_close: bool,
-    #[serde(default)]
-    pub use_app_window_controls: bool,
     /// 是否启用 Claude 插件联动
     #[serde(default)]
     pub enable_claude_plugin_integration: bool,
@@ -531,8 +513,6 @@ pub struct AppSettings {
     // ===== 终端设置 =====
     /// 首选终端应用（可选，默认使用系统默认终端）
     /// - macOS: "terminal" | "iterm2" | "warp" | "alacritty" | "kitty" | "ghostty" | "otty" | "wezterm" | "kaku"
-    /// - Windows: "cmd" | "powershell" | "wt" (Windows Terminal)
-    /// - Linux: "gnome-terminal" | "konsole" | "xfce4-terminal" | "alacritty" | "kitty" | "ghostty"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preferred_terminal: Option<String>,
 
@@ -562,7 +542,6 @@ impl Default for AppSettings {
         Self {
             show_in_tray: true,
             minimize_to_tray_on_close: true,
-            use_app_window_controls: false,
             enable_claude_plugin_integration: false,
             skip_claude_onboarding: false,
             launch_on_startup: false,
@@ -736,29 +715,17 @@ fn save_settings_file(settings: &AppSettings) -> Result<(), AppError> {
 
     let json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| AppError::JsonSerialize { source: e })?;
-    #[cfg(unix)]
-    {
-        use std::fs::OpenOptions;
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| AppError::io(&path, e))?;
-        file.write_all(json.as_bytes())
-            .map_err(|e| AppError::io(&path, e))?;
-    }
-
-    #[cfg(not(unix))]
-    {
-        fs::write(&path, json).map_err(|e| AppError::io(&path, e))?;
-    }
-
-    Ok(())
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| AppError::io(&path, e))?;
+    file.write_all(json.as_bytes())
+        .map_err(|e| AppError::io(&path, e))
 }
 
 static SETTINGS_STORE: OnceLock<RwLock<AppSettings>> = OnceLock::new();
@@ -901,7 +868,8 @@ mod tests {
     #[test]
     fn modeldeck_visibility_excludes_legacy_tools_and_round_trips_new_clients() {
         let legacy: VisibleApps = serde_json::from_value(serde_json::json!({
-            "gemini": true, "openclaw": true, "pi": true, "mcode": true, "hermes": false
+            "gemini": true, "openclaw": true, "pi": true, "mcode": true, "hermes": false,
+            "dsh": true, "copilot": true, "copilot-desktop": true
         }))
         .unwrap();
         for app in [
@@ -913,20 +881,14 @@ mod tests {
             assert!(!legacy.is_visible(&app));
         }
         assert!(legacy.is_visible(&AppType::Hermes));
-        for id in [
-            "antigravity",
-            "cursor-agent",
-            "cursor",
-            "muse",
-            "dsh",
-            "copilot",
-        ] {
+        for id in ["antigravity", "cursor-agent", "cursor", "muse"] {
             assert!(legacy.is_model_client_visible(id));
+        }
+        for id in ["dsh", "copilot", "copilot-desktop"] {
+            assert!(!legacy.is_model_client_visible(id));
         }
         let selected = VisibleApps {
             cursor_agent: Some(false),
-            dsh: Some(false),
-            copilot: Some(false),
             hermes: false,
             ..VisibleApps::default()
         };
@@ -934,8 +896,6 @@ mod tests {
             serde_json::from_value(serde_json::to_value(selected).unwrap()).unwrap();
         assert!(!restored.is_model_client_visible("cursor-agent"));
         assert!(restored.is_model_client_visible("cursor"));
-        assert!(!restored.is_model_client_visible("dsh"));
-        assert!(!restored.is_model_client_visible("copilot"));
         assert!(!restored.is_visible(&AppType::Hermes));
     }
 
@@ -971,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn override_paths_expand_windows_style_tilde_separators() {
+    fn override_paths_expand_legacy_backslash_tilde_separators() {
         let home = dirs::home_dir().expect("home directory");
         assert_eq!(
             resolve_override_path(r"~\pi\agent"),

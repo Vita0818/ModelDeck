@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-#[cfg(not(target_os = "windows"))]
 use std::fs;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -8,13 +7,8 @@ pub struct EnvConflict {
     pub var_name: String,
     pub var_value: String,
     pub source_type: String, // "system" | "file"
-    pub source_path: String, // Registry path or file path
+    pub source_path: String, // Process or file location
 }
-
-#[cfg(target_os = "windows")]
-use winreg::enums::*;
-#[cfg(target_os = "windows")]
-use winreg::RegKey;
 
 /// Check environment variables for conflicts
 pub fn check_env_conflicts(app: &str) -> Result<Vec<EnvConflict>, String> {
@@ -24,8 +18,6 @@ pub fn check_env_conflicts(app: &str) -> Result<Vec<EnvConflict>, String> {
     // Check system environment variables
     conflicts.extend(check_system_env(&keywords)?);
 
-    // Check shell configuration files (Unix only)
-    #[cfg(not(target_os = "windows"))]
     conflicts.extend(check_shell_configs(&keywords)?);
 
     Ok(conflicts)
@@ -62,45 +54,7 @@ fn matches_env_keyword(name: &str, keywords: &[EnvKeyword]) -> bool {
     })
 }
 
-/// Check system environment variables (Windows Registry or Unix env)
-#[cfg(target_os = "windows")]
-fn check_system_env(keywords: &[EnvKeyword]) -> Result<Vec<EnvConflict>, String> {
-    let mut conflicts = Vec::new();
-
-    // Check HKEY_CURRENT_USER\Environment
-    if let Ok(hkcu) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment") {
-        for (name, value) in hkcu.enum_values().filter_map(Result::ok) {
-            if matches_env_keyword(&name, keywords) {
-                conflicts.push(EnvConflict {
-                    var_name: name.clone(),
-                    var_value: value.to_string(),
-                    source_type: "system".to_string(),
-                    source_path: "HKEY_CURRENT_USER\\Environment".to_string(),
-                });
-            }
-        }
-    }
-
-    // Check HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Session Manager\Environment
-    if let Ok(hklm) = RegKey::predef(HKEY_LOCAL_MACHINE)
-        .open_subkey("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
-    {
-        for (name, value) in hklm.enum_values().filter_map(Result::ok) {
-            if matches_env_keyword(&name, keywords) {
-                conflicts.push(EnvConflict {
-                    var_name: name.clone(),
-                    var_value: value.to_string(),
-                    source_type: "system".to_string(),
-                    source_path: "HKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment".to_string(),
-                });
-            }
-        }
-    }
-
-    Ok(conflicts)
-}
-
-#[cfg(not(target_os = "windows"))]
+/// Check the process environment.
 fn check_system_env(keywords: &[EnvKeyword]) -> Result<Vec<EnvConflict>, String> {
     let mut conflicts = Vec::new();
 
@@ -119,8 +73,7 @@ fn check_system_env(keywords: &[EnvKeyword]) -> Result<Vec<EnvConflict>, String>
     Ok(conflicts)
 }
 
-/// Check shell configuration files for environment variable exports (Unix only)
-#[cfg(not(target_os = "windows"))]
+/// Check shell configuration files for environment variable exports.
 fn check_shell_configs(keywords: &[EnvKeyword]) -> Result<Vec<EnvConflict>, String> {
     let mut conflicts = Vec::new();
 

@@ -26,11 +26,16 @@ body:
         你的问题涉及哪个应用？
       multiple: true
       options:
+        - Codex CLI
         - Claude Code
-        - Codex
-        - Gemini CLI
+        - Claude Desktop
+        - Antigravity CLI
+        - Cursor CLI
+        - Cursor GUI
+        - Grok
+        - Muse Code
         - OpenCode
-        - OpenClaw
+        - Hermes
         - General / 通用
     validations:
       required: true

@@ -396,6 +396,13 @@ export const iconMetadata: Record<string, IconMetadata> = {
     keywords: ["git", "version control"],
     defaultColor: "#181717",
   },
+  cursor: {
+    name: "cursor",
+    displayName: "Cursor",
+    category: "tool",
+    keywords: ["cursor", "editor", "ide", "cli"],
+    defaultColor: "currentColor",
+  },
   githubcopilot: {
     name: "githubcopilot",
     displayName: "githubcopilot",

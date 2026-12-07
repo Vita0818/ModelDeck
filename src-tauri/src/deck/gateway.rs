@@ -1,4 +1,5 @@
 use super::*;
+use crate::model_clients::provider_adapter;
 use crate::proxy::{
     providers::{
         streaming, streaming_gemini, streaming_responses, transform, transform_gemini,
@@ -9,7 +10,7 @@ use crate::proxy::{
 use axum::{
     body::{Body, Bytes},
     extract::{Path, Request},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -22,6 +23,20 @@ fn error(status: StatusCode, message: &str) -> Response {
         Json(json!({"error":{"type":"modeldeck_error","message":message}})),
     )
         .into_response()
+}
+
+fn unsupported_count_tokens() -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({"type":"error","error":{"type":"not_implemented_error","message":"Exact token counting is unavailable for this upstream route"}})),
+    )
+        .into_response()
+}
+
+struct AnthropicForwarding {
+    headers: HeaderMap,
+    count_tokens: bool,
+    beta_query: bool,
 }
 
 fn authenticated(headers: &HeaderMap, query: Option<&str>, token: &str) -> bool {
@@ -109,6 +124,9 @@ pub async fn handle(Path((endpoint, path)): Path<(String, String)>, request: Req
 }
 
 pub async fn handle_client(client: &str, path: &str, request: Request) -> Response {
+    if !super::CLIENTS.contains(&client) {
+        return error(StatusCode::NOT_FOUND, "Unknown harness");
+    }
     let store = match read_store() {
         Ok(s) => s,
         Err(_) => {
@@ -166,7 +184,8 @@ fn aliases(
         .filter_map(|(alias, route)| {
             let model = store.models.get(&route.model_id)?;
             let provider = store.providers.get(&model.provider_id)?;
-            protocols_compatible(input, provider.protocol).then(|| alias.clone())
+            (!provider.is_retired() && protocols_compatible(input, provider.protocol))
+                .then(|| alias.clone())
         })
         .collect()
 }
@@ -185,13 +204,15 @@ fn catalog(
                 .and_then(|b| b.input_protocol)
                 .or_else(|| client_protocol(client))
         })
-        .unwrap_or(if path.starts_with("v1beta/") {
-            Protocol::Gemini
-        } else {
-            Protocol::OpenaiChat
-        });
-    let aliases = aliases(store, endpoint, input, client);
-    if input == Protocol::Gemini {
+        .or_else(|| path.starts_with("v1beta/").then_some(Protocol::Gemini));
+    let aliases = endpoint
+        .protocols
+        .iter()
+        .copied()
+        .filter(|protocol| input.is_none_or(|input| input == *protocol))
+        .flat_map(|protocol| aliases(store, endpoint, protocol, client))
+        .collect::<std::collections::BTreeSet<_>>();
+    if input == Some(Protocol::Gemini) {
         json!({"models":aliases.iter().map(|alias|{let model=&store.models[&endpoint.routes[alias].model_id];json!({"name":format!("models/{alias}"),"displayName":alias,"inputTokenLimit":model.context.saturating_sub(model.output),"outputTokenLimit":model.output,"supportedGenerationMethods":["generateContent","streamGenerateContent"]})}).collect::<Vec<_>>()})
     } else if client == Some("muse") {
         json!({"data":aliases.iter().enumerate().map(|(i,alias)|{let model=&store.models[&endpoint.routes[alias].model_id];json!({"id":alias,"model_id":alias,"provider_id":"meta","profile_id":alias,"display_label":alias,"visibility":"visible","release_date":"","display_order":i,"is_default":store.active_bindings.get("muse").is_some_and(|binding|binding.model==*alias),"context_limit":model.context,"output_limit":model.output})}).collect::<Vec<_>>()})
@@ -208,7 +229,23 @@ fn catalog(
                     Protocol::Anthropic => "anthropic_messages",
                     Protocol::Gemini => "gemini_generate_content",
                 }).collect::<Vec<_>>();
-            json!({"id":alias,"object":"model","type":"model","owned_by":"modeldeck","name":alias,"display_name":alias,"created_at":"2026-01-01T00:00:00Z","context_length":model.context,"api_types":api_types,"reasoning":{"supported_efforts":model.reasoning,"default_effort":endpoint.routes[alias].effort},"capabilities":{"output_modalities":["text"],"supports_tool_use":model.tools,"supports_streaming":true,"supports_reasoning":model.reasoning_supported.unwrap_or(!model.reasoning.is_empty()),"supports_vision":model.images,"context_length":model.context,"max_output_tokens":model.output}})
+            let mut entry = json!({"id":alias,"object":"model","type":"model","owned_by":"modeldeck","name":alias,"display_name":alias,"created_at":"2026-01-01T00:00:00Z","context_length":model.context,"api_types":api_types,"reasoning":{"supported_efforts":model.reasoning,"default_effort":endpoint.routes[alias].effort},"capabilities":{"output_modalities":["text"],"supports_tool_use":model.tools,"supports_streaming":true,"supports_reasoning":model.reasoning_supported.unwrap_or(!model.reasoning.is_empty()),"supports_vision":model.images,"context_length":model.context,"max_output_tokens":model.output}});
+            if api_types.contains(&"anthropic_messages") {
+                let long_context = model.context >= types::CLAUDE_LONG_CONTEXT_TOKENS;
+                entry["display_name"] = json!(model.name);
+                entry["max_input_tokens"] = json!(model.context);
+                entry["max_output_tokens"] = json!(model.output);
+                entry["max_tokens"] = json!(model.output);
+                entry["supports_1m"] = json!(long_context);
+                entry["prefer_1m"] = json!(long_context);
+                if let Some(effort) = types::claude_max_effort(&model.reasoning) {
+                    entry["max_effort_level"] = json!(effort);
+                }
+                if let Some(identity) = model.claude_behaves_as(alias, provider.protocol) {
+                    entry["behaves_as"] = json!(identity);
+                }
+            }
+            entry
         }).collect::<Vec<_>>(),"has_more":false})
     }
 }
@@ -255,10 +292,11 @@ async fn serve(
     if request.method() != axum::http::Method::POST {
         return error(StatusCode::NOT_FOUND, "Unsupported endpoint operation");
     }
+    let count_tokens = normalized == "messages/count_tokens";
     let input = match normalized {
         "responses" | "responses/compact" => Protocol::OpenaiResponses,
         "chat/completions" => Protocol::OpenaiChat,
-        "messages" => Protocol::Anthropic,
+        "messages" | "messages/count_tokens" => Protocol::Anthropic,
         s if s.starts_with("models/") => Protocol::Gemini,
         _ => return error(StatusCode::NOT_FOUND, "Unsupported endpoint operation"),
     };
@@ -274,6 +312,10 @@ async fn serve(
         );
     }
     let mut headers = request.headers().clone();
+    let beta_query = request.uri().query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(name, value)| name == "beta" && value == "true")
+    });
     let bytes = match axum::body::to_bytes(request.into_body(), 32 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => {
@@ -308,11 +350,11 @@ async fn serve(
             .map(|(model, _)| model.to_string())
             .unwrap_or_default()
     } else {
-        body.get("model")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or_else(|| binding.map(|b| b.model.clone()))
-            .unwrap_or_default()
+        match body.get("model") {
+            Some(Value::String(model)) => model.clone(),
+            Some(_) => return error(StatusCode::BAD_REQUEST, "Model ID must be a string"),
+            None => binding.map(|b| b.model.clone()).unwrap_or_default(),
+        }
     };
     if client == Some("antigravity")
         && alias == "gemini-3.1-flash-lite-preview"
@@ -326,18 +368,12 @@ async fn serve(
             };
         }
     }
-    if client == Some("claude-desktop") {
-        alias = alias.trim_end_matches("[1m]").to_string();
-        if !endpoint.routes.contains_key(&alias)
-            && crate::claude_desktop_config::is_claude_safe_model_id(&alias)
-        {
-            if let Some(binding) = binding {
-                alias = if alias.contains("haiku") && !binding.utility_model.is_empty() {
-                    binding.utility_model.clone()
-                } else {
-                    binding.model.clone()
-                };
-            }
+    let mut long_context = false;
+    if input == Protocol::Anthropic {
+        let (model, extended) = strip_claude_context_suffix(&alias);
+        if extended {
+            alias = model.to_owned();
+            long_context = true;
         }
     }
     if !aliases(store, endpoint, input, client).contains(&alias) {
@@ -359,6 +395,9 @@ async fn serve(
             "The provider resource is unavailable",
         );
     };
+    if count_tokens && provider.protocol != Protocol::Anthropic {
+        return unsupported_count_tokens();
+    }
     if normalized == "responses/compact" && provider.protocol != Protocol::OpenaiResponses {
         return error(
             StatusCode::NOT_IMPLEMENTED,
@@ -392,13 +431,33 @@ async fn serve(
         }
     };
     body["model"] = json!(model.upstream_id);
-    for field in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
-        if let Some(n) = body.get(field).and_then(Value::as_u64) {
-            body[field] = json!(n.min(model.output));
+    if !count_tokens {
+        for field in ["max_tokens", "max_output_tokens", "max_completion_tokens"] {
+            if let Some(n) = body.get(field).and_then(Value::as_u64) {
+                body[field] = json!(n.min(model.output));
+            }
         }
     }
     // Native controls pass through unchanged. Only fill a missing route default.
-    let effort = reasoning::prepare(input, &mut body, model, &route.effort);
+    let effort = if count_tokens {
+        String::new()
+    } else {
+        reasoning::prepare(input, &mut body, model, &route.effort)
+    };
+    let native_anthropic =
+        (input == Protocol::Anthropic && provider.protocol == Protocol::Anthropic).then(|| {
+            if long_context {
+                provider_adapter::append_anthropic_beta(
+                    &mut headers,
+                    HeaderValue::from_static("context-1m-2025-08-07"),
+                );
+            }
+            AnthropicForwarding {
+                headers: headers.clone(),
+                count_tokens,
+                beta_query,
+            }
+        });
     let profile = ClientProfile {
         connection_name: provider.name.clone(),
         endpoint: provider.base_url.clone(),
@@ -415,6 +474,7 @@ async fn serve(
             reasoning: model.reasoning.clone(),
             default_effort: route.effort.clone(),
             reasoning_supported: model.reasoning_supported,
+            claude_behaves_as: None,
         }],
         default_model: model.upstream_id.clone(),
         utility_model: String::new(),
@@ -450,7 +510,7 @@ async fn serve(
             crate::model_clients::gateway::gemini::handle(&http, &profile, &key, &path, body).await
         }
         Protocol::Anthropic | Protocol::OpenaiChat => {
-            forward_standard(&http, &profile, &key, input, body).await
+            forward_standard(&http, &profile, &key, input, body, native_anthropic).await
         }
     };
     public_response(response, &model.upstream_id, &alias).await
@@ -462,8 +522,12 @@ async fn forward_standard(
     key: &str,
     input: Protocol,
     mut body: Value,
+    native_anthropic: Option<AnthropicForwarding>,
 ) -> Response {
-    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let count_tokens = native_anthropic
+        .as_ref()
+        .is_some_and(|request| request.count_tokens);
+    let stream = !count_tokens && body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let provider = crate::model_clients::provider_adapter::project(p, key);
     let upstream = match p.protocol.as_str() {
         "anthropic" => Protocol::Anthropic,
@@ -474,11 +538,13 @@ async fn forward_standard(
     };
     let limit = p.models[0].output;
     let hints = transform_gemini::extract_anthropic_tool_schema_hints(&body);
-    crate::proxy::providers::normalize_anthropic_messages_for_provider(
-        &mut body,
-        &provider,
-        crate::proxy::providers::get_claude_api_format(&provider),
-    );
+    if !count_tokens {
+        crate::proxy::providers::normalize_anthropic_messages_for_provider(
+            &mut body,
+            &provider,
+            crate::proxy::providers::get_claude_api_format(&provider),
+        );
+    }
     let url = match (input, upstream) {
         (Protocol::Anthropic, Protocol::OpenaiChat) => {
             body = match crate::proxy::providers::transform_claude_request_for_api_format(
@@ -496,10 +562,6 @@ async fn forward_standard(
                     )
                 }
             };
-            if !p.effort.is_empty() {
-                body["reasoning_effort"] = json!(p.effort);
-            }
-            crate::model_clients::provider_adapter::adapt_chat(&mut body, &provider);
             crate::model_clients::provider_adapter::url(p, "chat/completions")
         }
         (Protocol::Anthropic, Protocol::OpenaiResponses) => {
@@ -518,12 +580,6 @@ async fn forward_standard(
                     )
                 }
             };
-            if !p.effort.is_empty() {
-                if !body["reasoning"].is_object() {
-                    body["reasoning"] = json!({});
-                }
-                body["reasoning"]["effort"] = json!(p.effort);
-            }
             body["store"] = json!(false);
             crate::model_clients::provider_adapter::url(p, "responses")
         }
@@ -543,13 +599,6 @@ async fn forward_standard(
                     )
                 }
             };
-            if !p.effort.is_empty() {
-                if !body["generationConfig"].is_object() {
-                    body["generationConfig"] = json!({});
-                }
-                body["generationConfig"]["thinkingConfig"] =
-                    json!({"thinkingLevel":p.effort.to_uppercase()});
-            }
             crate::model_clients::provider_adapter::url(
                 p,
                 &format!(
@@ -564,12 +613,33 @@ async fn forward_standard(
                 ),
             )
         }
+        (_, Protocol::Anthropic) if count_tokens => {
+            let Some(url) = provider_adapter::anthropic_count_url(p) else {
+                return unsupported_count_tokens();
+            };
+            body.as_object_mut().unwrap().remove("stream");
+            url
+        }
         (_, Protocol::Anthropic) => {
-            body["max_tokens"] = json!(body
+            let max_tokens = body
                 .get("max_tokens")
                 .and_then(Value::as_u64)
                 .unwrap_or(limit)
-                .min(limit));
+                .min(limit);
+            if body.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled") {
+                if let Some(budget) = body.pointer_mut("/thinking/budget_tokens") {
+                    if budget.as_u64().is_some_and(|tokens| tokens >= max_tokens) {
+                        if max_tokens <= 1024 {
+                            return error(
+                                StatusCode::BAD_REQUEST,
+                                "Manual thinking requires an output limit above 1024 tokens",
+                            );
+                        }
+                        *budget = json!(max_tokens - 1);
+                    }
+                }
+            }
+            body["max_tokens"] = json!(max_tokens);
             crate::model_clients::provider_adapter::url(p, "/v1/messages")
         }
         (_, Protocol::OpenaiChat) => {
@@ -578,11 +648,19 @@ async fn forward_standard(
         }
         _ => return error(StatusCode::BAD_REQUEST, "Unsupported protocol combination"),
     };
-    let req = http
+    let mut req = http
         .post(url)
         .header("accept-encoding", "identity")
         .json(&body);
-    let req = match crate::model_clients::provider_adapter::authenticate(req, p, key) {
+    let result = if let Some(forwarding) = native_anthropic {
+        if forwarding.beta_query {
+            req = req.query(&[("beta", "true")]);
+        }
+        provider_adapter::authenticate_with_anthropic_headers(req, p, key, &forwarding.headers)
+    } else {
+        provider_adapter::authenticate(req, p, key)
+    };
+    let req = match result {
         Ok(request) => request,
         Err(_) => {
             return error(
@@ -596,13 +674,7 @@ async fn forward_standard(
         Err(_) => return error(StatusCode::BAD_GATEWAY, "Upstream connection failed"),
     };
     if !upstream_response.status().is_success() {
-        return error(
-            upstream_response.status(),
-            &format!(
-                "Upstream returned HTTP {}",
-                upstream_response.status().as_u16()
-            ),
-        );
+        return provider_adapter::upstream_error(upstream_response).await;
     }
     if !stream {
         let data: Value = match upstream_response.json().await {

@@ -1622,17 +1622,6 @@
     "models": []
   },
   {
-    "id": "github-copilot",
-    "name": "GitHub Copilot",
-    "baseUrl": "https://api.githubcopilot.com",
-    "protocol": "anthropic",
-    "websiteUrl": "https://github.com/features/copilot",
-    "category": "third_party",
-    "icon": "github",
-    "iconColor": "#000000",
-    "models": []
-  },
-  {
     "id": "jiekou-ai",
     "name": "JieKou AI",
     "baseUrl": "https://api.jiekou.ai/anthropic",

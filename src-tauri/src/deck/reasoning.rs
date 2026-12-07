@@ -51,7 +51,13 @@ pub(super) fn prepare(
                 || body.get("enable_thinking").is_some()
                 || body.get("reasoning_split").is_some()
         }
-        Protocol::Anthropic => body.get("thinking").is_some() || effort(input, body).is_some(),
+        Protocol::Anthropic => {
+            effort(input, body).is_some()
+                || body.get("thinking").is_some_and(|thinking| {
+                    thinking.get("type").and_then(Value::as_str) != Some("adaptive")
+                        || thinking.get("budget_tokens").is_some()
+                })
+        }
         Protocol::Gemini => {
             body.pointer("/generationConfig/thinkingConfig").is_some()
                 || body.pointer("/generation_config/thinking_config").is_some()

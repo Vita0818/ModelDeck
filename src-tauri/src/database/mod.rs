@@ -58,6 +58,23 @@ pub struct Database {
 }
 
 impl Database {
+    /// Verify an installed build with the current state without running writes
+    /// or migrations against the live database.
+    pub(crate) fn verification_snapshot(path: &std::path::Path) -> Result<Self, AppError> {
+        let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|error| AppError::Database(error.to_string()))?;
+        let mut snapshot =
+            Connection::open_in_memory().map_err(|error| AppError::Database(error.to_string()))?;
+        rusqlite::backup::Backup::new(&source, &mut snapshot)
+            .and_then(|backup| {
+                backup.run_to_completion(256, std::time::Duration::from_millis(5), None)
+            })
+            .map_err(|error| AppError::Database(error.to_string()))?;
+        Ok(Self {
+            conn: Mutex::new(snapshot),
+        })
+    }
+
     /// 初始化数据库连接并创建表
     ///
     /// 数据库文件位于 `~/.cc-switch/cc-switch.db`
@@ -125,7 +142,8 @@ impl Database {
         if !db_path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open(db_path).map_err(|e| AppError::Database(e.to_string()))?;
+        let conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| AppError::Database(e.to_string()))?;
         let version = Self::get_user_version(&conn)?;
         Ok((version > SCHEMA_VERSION).then_some(version))
     }

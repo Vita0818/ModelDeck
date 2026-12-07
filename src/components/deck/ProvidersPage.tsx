@@ -33,6 +33,8 @@ import { Page, EmptyState } from "@/components/app/Page";
 import {
   PROTOCOLS,
   PROTOCOL_LABELS,
+  presetReasoningLevels,
+  reasoningLevelOptions,
   type ModelResource,
   type Protocol,
 } from "@/lib/api/deck";
@@ -45,22 +47,27 @@ import { ResourceToolbar } from "./ResourceToolbar";
 export default function ProvidersPage() {
   const { t } = useTranslation();
   const state = useResourceDraft();
-  const { draft, setDraft } = state;
+  const { draft, setDraft, view } = state;
   const [selectedId, setSelectedId] = useState("");
   const [picking, setPicking] = useState(false);
   const [revealKey, setRevealKey] = useState(false);
 
   const providers = useMemo(
-    () => Object.values(draft?.providers ?? {}),
+    () =>
+      Object.values(draft?.providers ?? {}).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      ),
     [draft],
   );
   const provider =
     (selectedId ? draft?.providers[selectedId] : undefined) ?? providers[0];
   const models = useMemo(
     () =>
-      Object.values(draft?.models ?? {}).filter(
-        (m) => m.providerId === provider?.id,
-      ),
+      Object.values(draft?.models ?? {})
+        .filter((m) => m.providerId === provider?.id)
+        .sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { numeric: true }),
+        ),
     [draft, provider],
   );
 
@@ -104,10 +111,31 @@ export default function ProvidersPage() {
   const patchModel = (id: string, patch: Partial<ModelResource>) => {
     const model = draft.models[id];
     if (!model) return;
+    const endpoints = { ...draft.endpoints };
+    let clearedDefault = false;
+    if (patch.reasoning) {
+      for (const endpoint of Object.values(endpoints)) {
+        let routes = endpoint.routes;
+        for (const [alias, route] of Object.entries(routes)) {
+          if (
+            route.modelId !== id ||
+            !route.effort ||
+            patch.reasoning.includes(route.effort)
+          )
+            continue;
+          routes = { ...routes, [alias]: { ...route, effort: "" } };
+          clearedDefault = true;
+        }
+        if (routes !== endpoint.routes)
+          endpoints[endpoint.id] = { ...endpoint, routes };
+      }
+    }
     setDraft({
       ...draft,
+      endpoints,
       models: { ...draft.models, [id]: { ...model, ...patch } },
     });
+    if (clearedDefault) toast.info(t("deck.effortDefaultsCleared"));
   };
 
   const addProvider = () => {
@@ -144,8 +172,15 @@ export default function ProvidersPage() {
         // value that would silently cap requests.
         context: m.context ?? 0,
         output: m.output ?? 0,
-        reasoning: [],
-        reasoningSupported: m.reasoning ?? null,
+        reasoning:
+          m.reasoning === false
+            ? []
+            : (m.effortLevels ??
+              (m.reasoning
+                ? presetReasoningLevels(m.id, preset.protocol, preset.baseUrl)
+                : [])),
+        reasoningSupported:
+          m.reasoning ?? (m.effortLevels?.length ? true : null),
         tools: true,
         images: m.images ?? false,
       };
@@ -303,7 +338,11 @@ export default function ProvidersPage() {
             <Row
               key={p.id}
               label={p.name}
-              description={p.baseUrl || t("deck.noEndpointUrl")}
+              description={
+                view?.retiredProviderIds?.includes(p.id)
+                  ? t("deck.upstreamRetired")
+                  : p.baseUrl || t("deck.noEndpointUrl")
+              }
               trailing={
                 <Badge variant={p.id === provider.id ? "default" : "secondary"}>
                   {
@@ -442,6 +481,7 @@ export default function ProvidersPage() {
             size="sm"
             className="mb-1.5"
             onClick={addModel}
+            disabled={view?.retiredProviderIds?.includes(provider.id)}
           >
             <Plus />
             {t("deck.addModel")}
@@ -453,6 +493,8 @@ export default function ProvidersPage() {
               <ModelEditor
                 key={model.id}
                 model={model}
+                protocol={provider.protocol}
+                baseUrl={provider.baseUrl}
                 onChange={(patch) => patchModel(model.id, patch)}
                 onDelete={() => deleteModel(model.id)}
               />
@@ -473,16 +515,22 @@ export default function ProvidersPage() {
 
 function ModelEditor({
   model,
+  protocol,
+  baseUrl,
   onChange,
   onDelete,
 }: {
   model: ModelResource;
+  protocol: Protocol;
+  baseUrl: string;
   onChange: (patch: Partial<ModelResource>) => void;
   onDelete: () => void;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const incomplete = !model.upstreamId || !model.context || !model.output;
+  const reasoningEnabled =
+    model.reasoningSupported ?? model.reasoning.length > 0;
 
   return (
     <div className="px-3.5 py-3">
@@ -567,14 +615,52 @@ function ModelEditor({
             </label>
             <label className="flex items-center gap-2 text-base">
               <Checkbox
-                checked={Boolean(model.reasoningSupported)}
+                checked={reasoningEnabled}
                 onCheckedChange={(checked) =>
-                  onChange({ reasoningSupported: checked })
+                  onChange({
+                    reasoningSupported: checked,
+                    reasoning: checked
+                      ? presetReasoningLevels(
+                          model.upstreamId,
+                          protocol,
+                          baseUrl,
+                        )
+                      : [],
+                  })
                 }
               />
               {t("deck.reasoning")}
             </label>
           </div>
+          {reasoningEnabled && (
+            <fieldset className="flex flex-wrap gap-x-4 gap-y-2 sm:col-span-2">
+              <legend className="mb-2 text-sm text-muted-foreground">
+                {t("deck.effortLevels")}
+              </legend>
+              {[
+                ...new Set([
+                  ...reasoningLevelOptions(protocol),
+                  ...model.reasoning,
+                ]),
+              ].map((level) => (
+                <label key={level} className="flex items-center gap-2 text-sm">
+                  <Checkbox
+                    checked={model.reasoning.includes(level)}
+                    onCheckedChange={(checked) =>
+                      onChange({
+                        reasoning: checked
+                          ? [...model.reasoning, level]
+                          : model.reasoning.filter(
+                              (candidate) => candidate !== level,
+                            ),
+                      })
+                    }
+                  />
+                  {level}
+                </label>
+              ))}
+            </fieldset>
+          )}
         </div>
       )}
     </div>

@@ -1747,11 +1747,22 @@ fn responses_web_search_call_from_anthropic_blocks(
 /// 以便在无服务端状态下保持多轮 reasoning 上下文。
 /// `codex_fast_mode`: 仅在 `is_codex_oauth` 为 true 时生效，控制是否注入
 /// `service_tier = "priority"`。
-pub fn anthropic_to_responses(
+#[cfg(test)]
+fn anthropic_to_responses(
     body: Value,
     cache_key: Option<&str>,
     is_codex_oauth: bool,
     codex_fast_mode: bool,
+) -> Result<Value, ProxyError> {
+    anthropic_to_responses_for(body, cache_key, is_codex_oauth, codex_fast_mode, None)
+}
+
+pub(super) fn anthropic_to_responses_for(
+    body: Value,
+    cache_key: Option<&str>,
+    is_codex_oauth: bool,
+    codex_fast_mode: bool,
+    provider: Option<&crate::provider::Provider>,
 ) -> Result<Value, ProxyError> {
     let mut result = json!({});
 
@@ -1812,13 +1823,15 @@ pub fn anthropic_to_responses(
         result["stream"] = v.clone();
     }
 
-    // Map Anthropic thinking → OpenAI Responses reasoning.effort
-    if let Some(model_name) = body.get("model").and_then(|m| m.as_str()) {
-        if super::transform::supports_reasoning_effort(model_name) {
-            if let Some(effort) = super::transform::resolve_reasoning_effort(&body) {
-                result["reasoning"] = json!({ "effort": effort });
-            }
-        }
+    let effort = super::transform::resolve_reasoning_effort_for(&body, provider, false);
+    if let Some(effort) = effort {
+        result["reasoning"] = json!({"effort":effort});
+    }
+    if effort.is_some_and(|effort| effort != "none")
+        || (body.pointer("/thinking/type").and_then(Value::as_str) == Some("adaptive")
+            && super::transform::anthropic_upstream_supports_effort(&body, provider))
+    {
+        result["reasoning"]["summary"] = json!("auto");
     }
 
     // stop_sequences → 丢弃 (Responses API 不支持)
@@ -4943,7 +4956,7 @@ mod tests {
     }
 
     #[test]
-    fn test_responses_thinking_adaptive_sets_reasoning_xhigh() {
+    fn test_responses_adaptive_requests_summary_at_default_effort() {
         let input = json!({
             "model": "gpt-5.4",
             "max_tokens": 1024,
@@ -4952,7 +4965,7 @@ mod tests {
         });
 
         let result = anthropic_to_responses(input, None, false, false).unwrap();
-        assert_eq!(result["reasoning"]["effort"], "xhigh");
+        assert_eq!(result["reasoning"], json!({"summary":"auto"}));
     }
 
     #[test]

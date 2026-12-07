@@ -38,6 +38,12 @@ pub struct UpstreamProvider {
     pub key_source: Option<String>,
 }
 
+impl UpstreamProvider {
+    pub(super) fn is_retired(&self) -> bool {
+        crate::product::is_retired_upstream(&self.base_url, self.provider_meta.as_ref())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelResource {
@@ -51,10 +57,78 @@ pub struct ModelResource {
     pub reasoning: Vec<String>,
     #[serde(default)]
     pub reasoning_supported: Option<bool>,
+    /// Explicit Claude compatibility identity for a deployment with an opaque ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_behaves_as: Option<String>,
     #[serde(default = "yes")]
     pub tools: bool,
     #[serde(default)]
     pub images: bool,
+}
+
+pub(super) const CLAUDE_LONG_CONTEXT_TOKENS: u64 = 1_000_000;
+
+pub(super) fn canonical_claude_model(id: &str) -> Option<String> {
+    let (id, _) = super::strip_claude_context_suffix(id.trim());
+    let id = id.rsplit('/').next()?.to_ascii_lowercase();
+    let id = id.rsplit("anthropic.").next()?.split(':').next()?;
+    let id = id.replace('.', "-");
+    let mut parts = id.strip_prefix("claude-")?.split('-');
+    let family = parts.next()?;
+    if !matches!(family, "opus" | "sonnet" | "haiku" | "fable" | "mythos") {
+        return None;
+    }
+    let version = |part: &str| part.len() <= 2 && part.parse::<u8>().is_ok();
+    let major = parts.next().filter(|part| version(part))?;
+    let mut model = format!("claude-{family}-{major}");
+    if let Some(minor) = parts.next().filter(|part| version(part)) {
+        model.push('-');
+        model.push_str(minor);
+    }
+    Some(model)
+}
+
+pub(super) fn claude_max_effort(levels: &[String]) -> Option<&'static str> {
+    ["max", "xhigh", "high", "medium", "low"]
+        .into_iter()
+        .find(|level| levels.iter().any(|candidate| candidate == level))
+}
+
+impl ModelResource {
+    pub(super) fn claude_behaves_as(&self, alias: &str, protocol: Protocol) -> Option<String> {
+        if let Some(model) = self
+            .claude_behaves_as
+            .as_deref()
+            .and_then(canonical_claude_model)
+            .or_else(|| canonical_claude_model(&self.upstream_id))
+        {
+            return Some(model);
+        }
+        if let Some(model) = canonical_claude_model(alias) {
+            return Some(model);
+        }
+        // A GPT Messages bridge can expose a Claude role for the client to use
+        // when choosing request features. The outbound model remains the GPT ID.
+        if !matches!(protocol, Protocol::OpenaiChat | Protocol::OpenaiResponses)
+            || !self.upstream_id.starts_with("gpt-")
+            || !crate::proxy::providers::transform::supports_reasoning_effort(&self.upstream_id)
+        {
+            return None;
+        }
+        let role = alias
+            .strip_prefix("anthropic/")
+            .unwrap_or(alias)
+            .strip_prefix("claude-")?
+            .split('-')
+            .next()?;
+        match role {
+            "fable" => Some("claude-fable-5-1".into()),
+            "opus" => Some("claude-opus-5-5".into()),
+            "sonnet" => Some("claude-sonnet-5-5".into()),
+            "haiku" => Some("claude-haiku-5-5".into()),
+            _ => None,
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -107,6 +181,23 @@ pub struct MigrationReport {
     pub retained: Vec<String>,
 }
 
+/// Preserve selections for removed clients without keeping them active or
+/// allowing their references to prevent edits to the current resource graph.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetiredBindings {
+    #[serde(default)]
+    pub bindings: BTreeMap<String, HarnessBinding>,
+    #[serde(default)]
+    pub active_bindings: BTreeMap<String, HarnessBinding>,
+}
+
+impl RetiredBindings {
+    fn is_empty(&self) -> bool {
+        self.bindings.is_empty() && self.active_bindings.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeckStore {
@@ -117,6 +208,8 @@ pub struct DeckStore {
     pub endpoints: BTreeMap<String, ExposedEndpoint>,
     pub bindings: BTreeMap<String, HarnessBinding>,
     pub active_bindings: BTreeMap<String, HarnessBinding>,
+    #[serde(default, skip_serializing_if = "RetiredBindings::is_empty")]
+    pub retired_bindings: RetiredBindings,
     pub migration: MigrationReport,
 }
 
@@ -130,6 +223,7 @@ impl Default for DeckStore {
             endpoints: BTreeMap::new(),
             bindings: BTreeMap::new(),
             active_bindings: BTreeMap::new(),
+            retired_bindings: RetiredBindings::default(),
             migration: MigrationReport::default(),
         }
     }
@@ -149,6 +243,14 @@ pub struct Compatibility {
 pub struct DeckView {
     pub store: DeckStore,
     pub compatibility: Vec<Compatibility>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retired_provider_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_clients: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_active_clients: Vec<String>,
     pub origin: String,
     pub commands: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub restored_without_backup: bool,
 }

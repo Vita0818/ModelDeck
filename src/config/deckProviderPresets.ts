@@ -20,6 +20,7 @@ export interface DeckPresetModel {
   context?: number;
   output?: number;
   reasoning?: boolean;
+  effortLevels?: string[];
   images?: boolean;
 }
 

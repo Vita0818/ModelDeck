@@ -6,8 +6,10 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, fs, os::unix::fs::PermissionsExt, path::Path};
+
+mod recovery;
+mod restoration;
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Snapshot {
@@ -19,6 +21,19 @@ struct Snapshot {
 struct Backup {
     original: Vec<Snapshot>,
     applied: Vec<Snapshot>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    original_missing: bool,
+}
+
+fn archive_recovery(client: &str, backup: &Backup) -> Result<(), String> {
+    let path = get_app_config_dir()
+        .join("deck-recovery")
+        .join(format!("{client}-{}.json", uuid::Uuid::new_v4().simple()));
+    atomic_write_private(
+        &path,
+        &serde_json::to_vec(backup).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())
 }
 
 fn backup_path(client: &str) -> Result<PathBuf, String> {
@@ -31,9 +46,6 @@ fn backup_path(client: &str) -> Result<PathBuf, String> {
 }
 
 fn paths(client: &str) -> Result<Vec<PathBuf>, String> {
-    if cli::supports(client) {
-        return Ok(cli::paths(client));
-    }
     let home = get_home_dir();
     let mut paths = match client {
         "claude" => vec![crate::config::get_claude_settings_path()],
@@ -44,18 +56,12 @@ fn paths(client: &str) -> Result<Vec<PathBuf>, String> {
         "grokbuild" => vec![crate::grok_config::get_grok_config_path()],
         "opencode" => vec![crate::opencode_config::get_opencode_config_path()],
         "hermes" => vec![crate::hermes_config::get_hermes_config_path()],
-        "claude-desktop" => {
-            crate::claude_desktop_config::managed_file_paths().map_err(|e| e.to_string())?
-        }
+        "claude-desktop" => crate::claude_desktop_config::managed_file_paths(),
         "antigravity" => vec![home.join(".gemini/antigravity-cli/settings.json")],
         "muse" => vec![home.join(".config/muse/settings.json")],
         "cursor-agent" => vec![],
         "cursor" => {
-            #[cfg(target_os = "macos")]
-            let dir = home.join("Library/Application Support");
-            #[cfg(not(target_os = "macos"))]
-            let dir = dirs::config_dir().unwrap_or(home);
-            let db = dir.join("Cursor/User/globalStorage/state.vscdb");
+            let db = home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
             vec![
                 db.clone(),
                 PathBuf::from(format!("{}-wal", db.display())),
@@ -75,22 +81,14 @@ fn capture(paths: &[PathBuf]) -> Result<Vec<Snapshot>, String> {
         .iter()
         .map(|path| match fs::read(path) {
             Ok(bytes) => {
-                #[cfg(unix)]
-                let mode = {
-                    use std::os::unix::fs::PermissionsExt;
-                    Some(
-                        fs::metadata(path)
-                            .map_err(|e| e.to_string())?
-                            .permissions()
-                            .mode(),
-                    )
-                };
-                #[cfg(not(unix))]
-                let mode = None;
+                let mode = fs::metadata(path)
+                    .map_err(|e| e.to_string())?
+                    .permissions()
+                    .mode();
                 Ok(Snapshot {
                     path: path.clone(),
                     bytes: Some(bytes),
-                    mode,
+                    mode: Some(mode),
                 })
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Snapshot {
@@ -152,6 +150,17 @@ fn json_or_empty(path: &Path) -> Result<Value, String> {
     }
 }
 
+fn claude_code_model_id(p: &ClientProfile, alias: &str) -> String {
+    let long_context = p.models.iter().any(|model| {
+        model.id == alias && model.context >= super::types::CLAUDE_LONG_CONTEXT_TOKENS
+    });
+    if long_context {
+        format!("{alias}[1m]")
+    } else {
+        alias.to_owned()
+    }
+}
+
 pub(super) fn generated_provider(client: &str, p: &ClientProfile) -> Result<Provider, String> {
     let base = format!("{}/v1", p.endpoint.trim_end_matches('/'));
     let config = match client {
@@ -166,10 +175,29 @@ pub(super) fn generated_provider(client: &str, p: &ClientProfile) -> Result<Prov
             }
             value["env"]["ANTHROPIC_BASE_URL"] = json!(p.endpoint);
             value["env"]["ANTHROPIC_AUTH_TOKEN"] = json!(p.local_token);
-            value["env"]
-                .as_object_mut()
-                .unwrap()
-                .remove("ANTHROPIC_API_KEY");
+            let env = value["env"].as_object_mut().unwrap();
+            env.remove("ANTHROPIC_API_KEY");
+            if client == "claude" {
+                // Replace the old connection's selectors and credential helper.
+                // Settings unrelated to the previous model connection stay in the snapshot.
+                env.retain(|key, _| {
+                    !matches!(
+                        key.as_str(),
+                        "ANTHROPIC_DEFAULT_MODEL"
+                            | "ANTHROPIC_SMALL_FAST_MODEL"
+                            | "CLAUDE_CODE_SUBAGENT_MODEL"
+                    ) && !key.starts_with("ANTHROPIC_CUSTOM_MODEL_OPTION")
+                        && !(key.starts_with("ANTHROPIC_DEFAULT_")
+                            && [
+                                "_MODEL_NAME",
+                                "_MODEL_DESCRIPTION",
+                                "_MODEL_SUPPORTED_CAPABILITIES",
+                            ]
+                            .iter()
+                            .any(|suffix| key.ends_with(suffix)))
+                });
+                value.as_object_mut().unwrap().remove("apiKeyHelper");
+            }
             for field in [
                 "ANTHROPIC_MODEL",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -181,36 +209,42 @@ pub(super) fn generated_provider(client: &str, p: &ClientProfile) -> Result<Prov
                     .strip_prefix("ANTHROPIC_DEFAULT_")
                     .and_then(|s| s.strip_suffix("_MODEL"))
                     .map(str::to_ascii_lowercase);
-                value["env"][field] = json!(if field == "ANTHROPIC_DEFAULT_HAIKU_MODEL"
-                    && !p.utility_model.is_empty()
-                {
-                    &p.utility_model
+                let alias =
+                    if field == "ANTHROPIC_DEFAULT_HAIKU_MODEL" && !p.utility_model.is_empty() {
+                        &p.utility_model
+                    } else {
+                        role.as_deref()
+                            .and_then(|role| {
+                                p.models
+                                    .iter()
+                                    .filter(|m| {
+                                        m.id.contains(&format!("-{role}-")) && !m.id.contains(':')
+                                    })
+                                    .max_by_key(|m| {
+                                        m.id.split(['-', '.', '/'])
+                                            .filter_map(|s| s.parse::<u64>().ok())
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .map(|m| &m.id)
+                            })
+                            .unwrap_or(&p.default_model)
+                    };
+                value["env"][field] = if client == "claude" {
+                    json!(claude_code_model_id(p, alias))
                 } else {
-                    role.as_deref()
-                        .and_then(|role| {
-                            p.models
-                                .iter()
-                                .filter(|m| {
-                                    m.id.contains(&format!("-{role}-")) && !m.id.contains(':')
-                                })
-                                .max_by_key(|m| {
-                                    m.id.split(['-', '.', '/'])
-                                        .filter_map(|s| s.parse::<u64>().ok())
-                                        .collect::<Vec<_>>()
-                                })
-                                .map(|m| &m.id)
-                        })
-                        .unwrap_or(&p.default_model)
-                });
+                    json!(alias)
+                };
             }
             if client == "claude" {
-                value["model"] = json!(p.default_model);
+                value["model"] = json!(claude_code_model_id(p, &p.default_model));
                 value["modelPicker"] = json!({
                     "replaceBuiltInOptions": true,
                     "options": p.models.iter().map(|m| {
-                        let mut row = json!({"model":m.id,"label":m.name});
-                        if let Some(id) = m.id.strip_prefix("anthropic/claude-") {
-                            row["behavesAs"] = json!(format!("claude-{}", id.split(':').next().unwrap_or(id).replace('.', "-")));
+                        // A nonempty subtitle replaces Claude Code's fallback
+                        // subtitle, which prints the model ID and its window marker.
+                        let mut row = json!({"model":claude_code_model_id(p, &m.id),"label":m.name,"description":p.connection_name});
+                        if let Some(id) = &m.claude_behaves_as {
+                            row["behavesAs"] = json!(id);
                         }
                         row
                     }).collect::<Vec<_>>()
@@ -308,7 +342,13 @@ pub(super) fn generated_provider(client: &str, p: &ClientProfile) -> Result<Prov
                         ClaudeDesktopModelRoute {
                             model: m.id.clone(),
                             label_override: Some(m.name.clone()),
-                            supports_1m: Some(m.context >= 1_000_000),
+                            supports_1m: Some(
+                                m.context >= super::types::CLAUDE_LONG_CONTEXT_TOKENS,
+                            ),
+                            prefer_1m: Some(m.context >= super::types::CLAUDE_LONG_CONTEXT_TOKENS),
+                            behaves_as: m.claude_behaves_as.clone(),
+                            max_effort: super::types::claude_max_effort(&m.reasoning)
+                                .map(str::to_owned),
                         },
                     )
                 })
@@ -320,14 +360,6 @@ pub(super) fn generated_provider(client: &str, p: &ClientProfile) -> Result<Prov
 }
 
 pub fn command(client: &str) -> Option<String> {
-    if cli::supports(client) {
-        return Some(cli::quote(
-            &get_app_config_dir()
-                .join("bin")
-                .join(client)
-                .to_string_lossy(),
-        ));
-    }
     (matches!(client, "antigravity" | "muse" | "cursor-agent")
         || client == "claude" && get_app_config_dir().join("bin/claude").exists())
     .then(|| {
@@ -345,15 +377,7 @@ fn claude_executable(p: &ClientProfile) -> Result<Option<PathBuf>, String> {
         if path == &managed || !path.is_file() {
             return false;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
-        }
-        #[cfg(not(unix))]
-        {
-            true
-        }
+        fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
     };
     if !p.executable.is_empty() {
         let path = PathBuf::from(&p.executable);
@@ -374,9 +398,12 @@ fn claude_executable(p: &ClientProfile) -> Result<Option<PathBuf>, String> {
     Ok(candidates.into_iter().find(usable))
 }
 
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
 fn claude_launcher(p: &ClientProfile, executable: &Path) -> String {
-    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\"'\"'"));
-    let mut script = format!("#!/bin/sh\n# Managed by ModelDeck: model connection only.\nset -eu\nmodel={}\neffort={}\nhas_effort=0\nnext_model=0\nfor arg do\n  if [ \"$next_model\" = 1 ]; then model=$arg; next_model=0; continue; fi\n  case \"$arg\" in\n    --) break;;\n    --model) next_model=1;;\n    --model=*) model=${{arg#--model=}};;\n    --effort|--effort=*) has_effort=1;;\n  esac\ndone\ncase \"$model\" in\n", quote(&p.default_model), quote(&p.effort));
+    let mut script = format!("#!/bin/sh\n# Managed by ModelDeck: model connection only.\nset -eu\nmodel={}\neffort={}\nhas_effort=0\nnext_model=0\nfor arg do\n  if [ \"$next_model\" = 1 ]; then model=$arg; next_model=0; continue; fi\n  case \"$arg\" in\n    --) break;;\n    --model) next_model=1;;\n    --model=*) model=${{arg#--model=}};;\n    --effort|--effort=*) has_effort=1;;\n  esac\ndone\ncase \"$model\" in *\\[1[mM]\\]) model=${{model%????}};; esac\ncase \"$model\" in\n", quote(&p.default_model), quote(&p.effort));
     for model in &p.models {
         script.push_str(&format!(
             "  {}) effort={};;\n",
@@ -395,14 +422,6 @@ pub fn apply(
     state: &AppState,
     commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    if client == "copilot-desktop" {
-        return copilot_desktop::apply(p, commit);
-    }
-    let cli_executable = if cli::supports(client) {
-        Some(cli::preflight(client, p)?)
-    } else {
-        None
-    };
     let claude_executable = if client == "claude" {
         claude_executable(p)?
     } else {
@@ -416,21 +435,47 @@ pub fn apply(
     let before = capture(&paths)?;
     let path = backup_path(client)?;
     let existing = read_backup(client, &path)?;
-    let mut original = existing
-        .as_ref()
-        .map(|b| b.original.clone())
-        .unwrap_or_else(|| before.clone());
-    // A newer adapter may own an additional file (for example Claude's max
-    // launcher). Include its pre-apply state even when an older backup exists.
-    for snapshot in &before {
-        if !original.iter().any(|old| old.path == snapshot.path) {
-            original.push(snapshot.clone());
+    // An old executable/catalog can no longer be projectable even though its
+    // activation record remains. Never mistake that active reroute for the
+    // pre-ModelDeck baseline when applying a replacement selection.
+    let previous_store = read_store()
+        .ok()
+        .filter(|store| store.active_bindings.contains_key(client));
+    let was_active = previous.is_some() || previous_store.is_some();
+    let original = match (was_active, &existing) {
+        (true, Some(backup)) => restoration::baseline(client, backup, &before)?,
+        (true, None) => {
+            let ownership = match previous {
+                Some(profile) => recovery::Ownership::from_profile(profile),
+                None => recovery::Ownership::from_store(
+                    previous_store
+                        .as_ref()
+                        .ok_or("Applied connection record is unavailable")?,
+                    client,
+                )?,
+            };
+            recovery::plan(client, &ownership, &before)?
         }
+        // Start a fresh baseline for a new activation, including when an old
+        // backup could not be cleaned up after a successful restore.
+        _ => before.clone(),
+    };
+    let original_missing = was_active
+        && existing
+            .as_ref()
+            .is_none_or(|backup| backup.original_missing);
+    if original_missing && existing.is_none() {
+        archive_recovery(
+            client,
+            &Backup {
+                original: original.clone(),
+                applied: before.clone(),
+                original_missing: true,
+            },
+        )?;
     }
     let result = (|| {
-        if let Some(executable) = cli_executable.as_ref() {
-            cli::apply(client, p, executable)?;
-        } else if let Some(adapter) = adapter {
+        if let Some(adapter) = adapter {
             // Native adapters consume an ephemeral catalog; the global graph
             // remains the only model source and is read on every gateway call.
             adapters::apply_deck(adapter, p, previous, || Ok(()))?;
@@ -516,6 +561,7 @@ pub fn apply(
         let backup = Backup {
             original,
             applied: capture(&paths)?,
+            original_missing,
         };
         atomic_write_private(
             &path,
@@ -540,38 +586,272 @@ pub fn apply(
     Ok(())
 }
 
-pub fn restore(client: &str, commit: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
-    if client == "copilot-desktop" {
-        return copilot_desktop::restore(commit);
-    }
+struct PreparedRestore {
+    backup_path: PathBuf,
+    backup: Backup,
+    before: Vec<Snapshot>,
+    restored: Vec<Snapshot>,
+}
+
+fn prepare_restore(
+    client: &str,
+    ownership: Option<&recovery::Ownership>,
+    cursor_guard: fn() -> Result<(), String>,
+) -> Result<PreparedRestore, String> {
     if client == "cursor" {
-        adapters::ensure_cursor_closed()?;
+        cursor_guard()?;
     }
     let path = backup_path(client)?;
-    let backup =
-        read_backup(client, &path)?.ok_or("Original native configuration backup is unavailable")?;
-    let before = capture(
-        &backup
-            .applied
-            .iter()
-            .map(|s| s.path.clone())
-            .collect::<Vec<_>>(),
-    )?;
-    for (current, expected) in before.iter().zip(&backup.applied) {
-        let digest = |bytes: &Option<Vec<u8>>| bytes.as_ref().map(|b| Sha256::digest(b).to_vec());
-        if digest(&current.bytes) != digest(&expected.bytes) {
-            return Err(format!("{} changed after ModelDeck applied it; restore was stopped to preserve those edits",current.path.display()));
+    let backup = match read_backup(client, &path)? {
+        Some(backup) => backup,
+        None => {
+            let fallback;
+            let ownership = match ownership {
+                Some(ownership) => ownership,
+                None => {
+                    fallback = recovery::Ownership::from_store(&read_store()?, client)?;
+                    &fallback
+                }
+            };
+            let before = capture(&paths(client)?)?;
+            let backup = Backup {
+                original: recovery::plan(client, ownership, &before)?,
+                applied: before,
+                original_missing: true,
+            };
+            // Preserve the current state for inspection/recovery, and write a
+            // retryable restore record before touching any native files.
+            archive_recovery(client, &backup)?;
+            atomic_write_private(
+                &path,
+                &serde_json::to_vec(&backup).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+            backup
+        }
+    };
+    let mut paths = Vec::new();
+    for snapshot in backup.original.iter().chain(&backup.applied) {
+        if !paths.contains(&snapshot.path) {
+            paths.push(snapshot.path.clone());
         }
     }
-    if let Err(error) = restore_files(&backup.original) {
-        restore_files(&before)?;
-        return Err(error);
+    let before = capture(&paths)?;
+    // Preflight every file before writing any of them. Client-owned settings
+    // and refreshed logins must not prevent undoing our model configuration.
+    let restored = if client == "cursor" {
+        restoration::cursor(&backup, &before)?
+    } else {
+        restoration::files(&backup, &before)?
+    };
+    Ok(PreparedRestore {
+        backup_path: path,
+        backup,
+        before,
+        restored,
+    })
+}
+
+fn apply_restoration(
+    before: &[Snapshot],
+    restored: &[Snapshot],
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let current = capture(&before.iter().map(|s| s.path.clone()).collect::<Vec<_>>())?;
+    for (current, expected) in current.iter().zip(before) {
+        if current.bytes != expected.bytes || current.mode != expected.mode {
+            return Err(format!(
+                "{} changed while preparing restoration; retry before exiting",
+                current.path.display()
+            ));
+        }
     }
-    if let Err(error) = commit() {
-        restore_files(&before)?;
-        return Err(error);
+    if let Err(error) = restore_files(restored).and_then(|()| commit()) {
+        return match restore_files(before) {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(format!("{error}; restoration rollback failed: {rollback}")),
+        };
     }
-    fs::remove_file(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn finish_restore(plan: &PreparedRestore) {
+    // Keep the backup until the native files and activation state are both
+    // committed. Cleanup failure cannot turn a completed restore into a false
+    // failure; a new activation takes a fresh baseline above.
+    if let Err(error) = fs::remove_file(&plan.backup_path) {
+        log::warn!(
+            "Native configuration restored, but backup cleanup failed at {}: {error}",
+            plan.backup_path.display()
+        );
+    }
+}
+
+pub fn restore(client: &str, commit: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
+    let plan = prepare_restore(client, None, adapters::ensure_cursor_closed)?;
+    apply_restoration(&plan.before, &plan.restored, commit)?;
+    finish_restore(&plan);
+    Ok(plan.backup.original_missing)
+}
+
+pub(super) fn restore_all_for_exit(
+    store: Option<DeckStore>,
+    legacy: crate::model_clients::ClientStore,
+) -> Result<(), String> {
+    restore_all_for_exit_with_guard(store, legacy, adapters::ensure_cursor_closed)
+}
+
+#[cfg(unix)]
+fn preserve_native_launch_command(
+    plan: &mut PreparedRestore,
+    client: &str,
+    selected: &str,
+) -> Result<(), String> {
+    let launcher = get_app_config_dir().join("bin").join(client);
+    let Some(before) = plan
+        .before
+        .iter()
+        .find(|s| s.path == launcher && recovery::managed_launcher(s))
+    else {
+        return Ok(());
+    };
+    let Some(restored) = plan
+        .restored
+        .iter_mut()
+        .find(|s| s.path == launcher && s.bytes.is_none())
+    else {
+        return Ok(());
+    };
+    let executable = if selected.is_empty() {
+        let Some(path) = crate::harnesses::find_executable(client) else {
+            return Ok(());
+        };
+        path
+    } else {
+        PathBuf::from(selected)
+    };
+    let real = executable
+        .canonicalize()
+        .unwrap_or_else(|_| executable.clone());
+    let managed = get_app_config_dir().join("bin");
+    if !executable.is_absolute() || real.starts_with(managed.canonicalize().unwrap_or(managed)) {
+        return Err(format!(
+            "{client}: choose the original executable before restoring the launch command"
+        ));
+    }
+    restored.bytes = Some(
+        format!(
+            "#!/bin/sh\n# ModelDeck native launcher: no gateway required.\nexec {} \"$@\"\n",
+            quote(&executable.to_string_lossy())
+        )
+        .into_bytes(),
+    );
+    // A previously supplied command may be referenced by shell aliases and
+    // shortcuts. Keep that path executable, without model/env/effort patches.
+    restored.mode = Some(before.mode.unwrap_or(0o700) | 0o100);
+    Ok(())
+}
+
+fn restore_all_for_exit_with_guard(
+    mut store: Option<DeckStore>,
+    mut legacy: crate::model_clients::ClientStore,
+    cursor_guard: fn() -> Result<(), String>,
+) -> Result<(), String> {
+    let clients: std::collections::BTreeSet<String> = store
+        .as_ref()
+        .into_iter()
+        .flat_map(|s| s.active_bindings.keys().cloned())
+        .chain(
+            legacy
+                .active
+                .iter()
+                .filter(|(_, p)| p.enabled)
+                .map(|(c, _)| c.id().to_string()),
+        )
+        .collect();
+    let mut plans = Vec::new();
+    // Validate and prepare every client before changing any native file. A
+    // running Cursor or a config conflict must not cause a partial exit.
+    for client in &clients {
+        let legacy_profile = ModelClient::try_from_id(client)
+            .and_then(|id| legacy.active.get(&id))
+            .filter(|p| p.enabled);
+        let ownership = if let Some(store) = store
+            .as_ref()
+            .filter(|s| s.active_bindings.contains_key(client))
+        {
+            recovery::Ownership::from_store(store, client)?
+        } else {
+            recovery::Ownership::from_profile(
+                legacy_profile.ok_or("Applied connection record is unavailable")?,
+            )
+        };
+        let mut plan = prepare_restore(client, Some(&ownership), cursor_guard)
+            .map_err(|error| format!("{client}: {error}"))?;
+        // A pre-Deck snapshot can itself point at the old model-clients
+        // gateway. Remove that dependency too before stopping the process.
+        if let Some(profile) = legacy_profile {
+            let recovered = recovery::plan(
+                client,
+                &recovery::Ownership::from_profile(profile),
+                &plan.restored,
+            )
+            .map_err(|error| format!("{client}: {error}"))?;
+            if recovered
+                .iter()
+                .zip(&plan.restored)
+                .any(|(a, b)| a.bytes != b.bytes)
+            {
+                plan.backup.original_missing = true;
+                plan.backup.original = recovered.clone();
+                archive_recovery(client, &plan.backup)?;
+                plan.restored = recovered;
+            }
+        }
+        #[cfg(unix)]
+        {
+            let selected = store
+                .as_ref()
+                .and_then(|s| s.active_bindings.get(client))
+                .map(|b| b.executable.as_str())
+                .or_else(|| legacy_profile.map(|p| p.executable.as_str()))
+                .unwrap_or("");
+            preserve_native_launch_command(&mut plan, client, selected)?;
+        }
+        plans.push(plan);
+    }
+    let mut before: Vec<_> = plans.iter().flat_map(|p| p.before.clone()).collect();
+    let mut restored: Vec<_> = plans.iter().flat_map(|p| p.restored.clone()).collect();
+    let mut stage_store = |path: PathBuf, bytes: Vec<u8>| -> Result<(), String> {
+        let old = capture(std::slice::from_ref(&path))?.remove(0);
+        let new = Snapshot {
+            path,
+            bytes: Some(bytes),
+            mode: old.mode,
+        };
+        before.push(old);
+        restored.push(new);
+        Ok(())
+    };
+    if let Some(store) = store.as_mut().filter(|s| !s.active_bindings.is_empty()) {
+        store.active_bindings.clear();
+        store.revision += 1;
+        stage_store(
+            config_path(),
+            serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?,
+        )?;
+    }
+    if legacy.active.values().any(|p| p.enabled) {
+        legacy.active.retain(|_, p| !p.enabled);
+        stage_store(
+            crate::model_clients::config_path(),
+            serde_json::to_vec_pretty(&legacy).map_err(|e| e.to_string())?,
+        )?;
+    }
+    apply_restoration(&before, &restored, || Ok(()))?;
+    for plan in plans {
+        finish_restore(&plan);
+    }
     Ok(())
 }
 

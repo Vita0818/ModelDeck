@@ -49,6 +49,9 @@ vi.mock("@/components/usage/UsageDashboard", () => ({
     </div>
   ),
 }));
+vi.mock("@/components/harnesses/HarnessManagerPage", () => ({
+  default: () => <div data-testid="harness-manager-page" />,
+}));
 vi.mock("@/components/DeepLinkImportDialog", () => ({
   DeepLinkImportDialog: () => null,
 }));
@@ -98,6 +101,19 @@ describe("App shell", () => {
     expect(invokeMock).not.toHaveBeenCalledWith("get_skills_migration_result");
   });
 
+  it("renders the Cursor mark for both client entries", async () => {
+    const { default: App } = await import("@/App");
+    renderApp(App);
+
+    for (const name of ["Cursor CLI", "Cursor GUI"]) {
+      const button = await screen.findByRole("button", {
+        name: new RegExp(`${name}$`),
+      });
+      const icon = button.querySelector(`span[title="${name}"] svg`);
+      expect(icon?.querySelector("title")).toHaveTextContent("Cursor");
+    }
+  });
+
   it("recovers a removed memory destination to the last client while keeping usage", async () => {
     localStorage.setItem("modeldeck-route", "hermesMemory");
     localStorage.setItem("modeldeck-last-client", "hermes");
@@ -115,6 +131,20 @@ describe("App shell", () => {
     fireEvent.click(screen.getByRole("button", { name: /nav\.usage/ }));
     expect(await screen.findByTestId("usage-page")).toBeInTheDocument();
   });
+
+  it.each(["dsh", "openclaw", "copilot", "copilot-desktop"])(
+    "falls back to Codex when the saved client %s has been removed",
+    async (client) => {
+      localStorage.setItem("modeldeck-route", `client:${client}`);
+      localStorage.setItem("modeldeck-last-client", client);
+      const { default: App } = await import("@/App");
+      renderApp(App);
+      expect(
+        await screen.findByRole("heading", { name: "Codex CLI" }),
+      ).toBeInTheDocument();
+      expect(localStorage.getItem("modeldeck-route")).toBe("client:codex");
+    },
+  );
 
   it("keeps the sidebar visible on every destination", async () => {
     const { default: App } = await import("@/App");
@@ -177,6 +207,19 @@ describe("App shell", () => {
       usageDashboardRefreshIntervalMs: 5000,
       sessionAutoSyncEnabled: true,
     });
+  });
+
+  it("opens the harness manager and persists its destination", async () => {
+    const { default: App } = await import("@/App");
+    renderApp(App);
+    fireEvent.click(
+      await screen.findByRole("button", { name: "harnessManager.title" }),
+    );
+    expect(
+      await screen.findByTestId("harness-manager-page"),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("sidebar")).toBeInTheDocument();
+    expect(localStorage.getItem("modeldeck-route")).toBe("harnesses");
   });
 
   it("navigates to the resource layer as a peer of the clients", async () => {

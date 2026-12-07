@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-const CURSOR_STORAGE: &str = "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser";
+pub(crate) const CURSOR_STORAGE: &str = "src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser";
 const CURSOR_ADAPTER: &str = include_str!("../../resources/cursor-models.cjs");
 const CURSOR_LOCAL_ADAPTER: &str = include_str!("../../resources/cursor-local.cjs");
 const CURSOR_MANIFEST: &str = include_str!("../../resources/cursor-models.manifest.json");
@@ -67,56 +67,18 @@ fn native_config(client: ModelClient) -> PathBuf {
         ModelClient::Muse => get_home_dir().join(".config/muse/settings.json"),
         ModelClient::CursorAgent => get_home_dir().join(".cursor/cli-config.json"),
         ModelClient::Cursor => {
-            #[cfg(target_os = "macos")]
-            let dir = get_home_dir().join("Library/Application Support");
-            #[cfg(not(target_os = "macos"))]
-            let dir = dirs::config_dir().unwrap_or_else(get_home_dir);
-            dir.join("Cursor/User/globalStorage/state.vscdb")
+            get_home_dir().join("Library/Application Support/Cursor/User/globalStorage/state.vscdb")
         }
     }
 }
 
 fn find_executable(client: ModelClient) -> Option<PathBuf> {
-    let name = match client {
-        ModelClient::Antigravity => "agy",
+    crate::harnesses::find_executable(match client {
+        ModelClient::Antigravity => "antigravity",
         ModelClient::Muse => "muse",
         ModelClient::CursorAgent => "cursor-agent",
         ModelClient::Cursor => "cursor",
-    };
-    let mut candidates = Vec::new();
-    if client == ModelClient::CursorAgent {
-        candidates.extend([
-            get_home_dir().join(".local/bin/cursor-agent-local"),
-            PathBuf::from("/usr/local/bin/cursor-agent-local"),
-        ]);
-        if let Some(path) = std::env::var_os("PATH") {
-            candidates.extend(std::env::split_paths(&path).map(|p| p.join("cursor-agent-local")));
-        }
-    }
-    if client == ModelClient::Muse {
-        if let Ok(version) = fs::read_to_string(get_home_dir().join(".local/bin/.muse-version")) {
-            let version = version.trim();
-            if !version.is_empty()
-                && version
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-            {
-                candidates.push(
-                    get_home_dir()
-                        .join(".local/bin")
-                        .join(format!("muse-bin-{version}")),
-                );
-            }
-        }
-    }
-    candidates.extend([
-        get_home_dir().join(".local/bin").join(name),
-        PathBuf::from("/usr/local/bin").join(name),
-    ]);
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|p| p.join(name)));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+    })
 }
 
 fn executable(client: ModelClient, p: &ClientProfile) -> Result<PathBuf, String> {
@@ -163,36 +125,20 @@ pub fn preflight(client: ModelClient, p: &ClientProfile) -> Result<(), String> {
                 return Err(format!("Antigravity {version} does not support this custom-model API-key configuration. Update the existing CLI to 1.2.16 or newer, then apply again."));
             }
         }
-        #[cfg(not(unix))]
-        return Err("Managed CLI launchers currently require macOS or Linux".into());
     }
     Ok(())
 }
 
 pub(crate) fn ensure_cursor_closed() -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let check = std::process::Command::new("pgrep")
-            .args(["-x", "Cursor|cursor"])
-            .output()
-            .map_err(|_| "Cannot check whether Cursor is running")?;
-        match check.status.code(){Some(0)=>return Err("Quit Cursor IDE before applying model settings so its running process cannot overwrite them".into()),Some(1)=>{},_=>return Err("Cannot confirm that Cursor is closed; native configuration has not been changed".into())}
+    let check = std::process::Command::new("pgrep")
+        .args(["-x", "Cursor|cursor"])
+        .output()
+        .map_err(|_| "Cannot check whether Cursor is running")?;
+    match check.status.code() {
+        Some(0) => Err("Quit Cursor IDE before applying model settings so its running process cannot overwrite them".into()),
+        Some(1) => Ok(()),
+        _ => Err("Cannot confirm that Cursor is closed; native configuration has not been changed".into()),
     }
-    #[cfg(windows)]
-    {
-        let check = std::process::Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq Cursor.exe", "/NH"])
-            .output()
-            .map_err(|_| "Cannot check whether Cursor is running")?;
-        if !check.status.success()
-            || String::from_utf8_lossy(&check.stdout)
-                .to_lowercase()
-                .contains("cursor.exe")
-        {
-            return Err("Quit Cursor IDE before applying model settings".into());
-        }
-    }
-    Ok(())
 }
 
 fn command_version(executable: &Path) -> Result<String, String> {

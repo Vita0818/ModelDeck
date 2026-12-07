@@ -37,8 +37,60 @@ export interface ModelResource {
   output: number;
   reasoning: string[];
   reasoningSupported?: boolean | null;
+  claudeBehavesAs?: string;
   tools: boolean;
   images: boolean;
+}
+
+export const REASONING_LEVELS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+];
+
+export function reasoningLevelOptions(protocol: Protocol): string[] {
+  if (protocol === "anthropic")
+    return ["low", "medium", "high", "xhigh", "max"];
+  if (protocol === "gemini") return ["minimal", "low", "medium", "high"];
+  return REASONING_LEVELS;
+}
+
+export function presetReasoningLevels(
+  modelId: string,
+  protocol: Protocol,
+  baseUrl: string,
+): string[] {
+  const model = modelId.toLowerCase().split("/").at(-1) ?? "";
+  const common = ["low", "medium", "high"];
+  if (
+    protocol === "openai-chat" &&
+    /^https:\/\/openrouter\.ai(?:\/|$)/i.test(baseUrl)
+  ) {
+    return common;
+  }
+  if (model.startsWith("deepseek-v4")) return ["high", "max"];
+  if (model.startsWith("gpt-5.6") || model.startsWith("gpt-6")) {
+    return [...common, "xhigh", "max"];
+  }
+  if (/^gpt-[5-9]|^o[134](?:-|$)/.test(model)) return common;
+  if (
+    /claude-(?:opus|sonnet)-5|claude-(?:fable|mythos)-|claude-haiku-5\.5/.test(
+      model,
+    )
+  ) {
+    return [...common, "xhigh", "max"];
+  }
+  if (/claude-(?:opus-4[.-][5-8]|sonnet-4[.-]6)/.test(model)) return common;
+  if (protocol === "gemini" && model.startsWith("gemini-3")) {
+    return model.includes("flash") ? ["minimal", ...common] : ["low", "high"];
+  }
+  // A catalog flag can describe a toggle or a token budget with no effort enum.
+  return [];
 }
 
 export function defaultReasoningEffort(model?: ModelResource): string {
@@ -93,8 +145,12 @@ export interface Compatibility {
 export interface DeckView {
   store: DeckStore;
   compatibility: Compatibility[];
+  retiredProviderIds?: string[];
+  unavailableClients?: ClientId[];
+  unavailableActiveClients?: ClientId[];
   origin: string;
   commands?: Partial<Record<ClientId, string>>;
+  restoredWithoutBackup?: boolean;
 }
 
 export const deckApi = {

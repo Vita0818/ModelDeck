@@ -6,15 +6,18 @@ ModelDeck is an independently maintained personal desktop application for model 
 
 ## Version 0.4.2
 
-The application keeps three areas:
+The application provides four areas:
 
 - **Resources:** shared upstream providers, credentials, model capabilities and reasoning tiers, exposed through endpoint aliases and routes.
 - **Client connections:** select an endpoint, default model and auxiliary model, then explicitly apply or restore native configuration.
+- **Harness manager:** inspect supported clients, install and update CLI distributions, follow official desktop downloads, and track background tasks and logs. See [installation management](docs/HARNESS_MANAGEMENT.md).
 - **Usage and settings:** read actual client usage records and manage pricing, the gateway, upstream network proxy, window behavior, directories, logging and local database archives.
 
-Supported clients are **Codex CLI, Claude Code, Claude Desktop, Antigravity CLI, Cursor CLI, Cursor GUI, Grok, Muse Code, OpenCode, Hermes, DeepSeek Harness (DSH), GitHub Copilot CLI and GitHub Copilot desktop**. DSH and Copilot CLI connect to shared endpoints through managed launch commands; see [the setup guide](docs/TWO_LAYER_MODELDECK.md#deepseek-harness-与-github-copilot). Native usage collectors cover Claude Code, Codex CLI, OpenCode and Grok. Other clients retain historical records; consult the usage page's data-source descriptions for coverage.
+Supported clients are **Codex CLI, Claude Code, Claude Desktop, Antigravity CLI, Cursor CLI, Cursor GUI, Grok, Muse Code, OpenCode, and Hermes**. Native usage collectors cover Claude Code, Codex CLI, OpenCode and Grok. Other clients retain historical records. The usage page describes coverage by data source.
 
-Memory, MCP, Skills, prompts, session browsing, OpenClaw workspaces, the OAuth account center, cloud sync, automatic failover, scripted quota queries, tool installers and application auto-updates have had their management UI and runtime implementations removed. Native management and usage collectors for MiniMax Code, OpenClaw, Pi and Gemini CLI are excluded from the build. The Gemini model protocol remains supported for model routing and Antigravity.
+DeepSeek Harness, OpenClaw, and GitHub Copilot integrations have been retired. Previously saved client bindings are retained as inactive records. [Existing data and upgrade behavior](docs/TWO_LAYER_MODELDECK.md#现有数据)
+
+Memory, MCP, Skills, prompts, session browsing, OpenClaw workspaces, the OAuth account center, cloud sync, automatic failover, scripted quota queries and application auto-updates have had their management UI and runtime implementations removed. Native management and usage collectors for MiniMax Code, OpenClaw, Pi and Gemini CLI are excluded from the build. The Gemini model protocol remains supported for model routing and Antigravity.
 
 Provider-specific authentication headers, URL construction, request fields, reasoning parameters and streaming conversions remain in the model transport layer. A route edit affects all clients referencing it; bindings store references instead of copying upstream credentials and catalogs.
 
@@ -22,7 +25,11 @@ See [the two-layer guide](docs/TWO_LAYER_MODELDECK.md), [client adapters](docs/C
 
 ## Native configuration and data
 
-Resources live in `model-deck.json`. Migration and provider-link import save resources and selections; native files change only after an explicit apply. Managed files are snapshotted before application, and restoration checks for external edits.
+Resources live in `model-deck.json`. Migration and provider-link import save resources and selections; applying a connection writes native configuration, and restoration or a graceful quit releases it. Managed files are snapshotted before application. Restoration reverts managed model fields while preserving later client preferences, stopping when a managed field conflicts. Cursor GUI restores model fields without rolling back the account and session database.
+
+If an applied connection has lost its original snapshot, restoration archives the current state in `deck-recovery/` and removes identifiable ModelDeck connection overrides. It reports that historical custom model settings could not be recovered. Native login remains with the client.
+
+Quitting restores all applied clients before stopping the gateway. A restore conflict cancels the quit and leaves the app and gateway running. Closing to the tray keeps connections active; an in-app restart retains applied connections. Restart running clients to load restored configuration. Saved resources and selections are retained.
 
 Client-owned memory files, MCP settings and unrelated native preferences remain with each client. The ChatGPT desktop application and official OAuth login are exempt. Codex CLI apply and restore manage model configuration and generated catalogs, preserving official login files even when older backups contain login snapshots.
 
@@ -45,17 +52,16 @@ pnpm dev
 pnpm typecheck
 pnpm format:check
 pnpm test:unit
-cd src-tauri
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
+pnpm check:rust
 ```
 
 ModelDeck desktop releases target macOS. Run `pnpm build` to build the app. The `./scripts/build-modeldeck-macos.sh` helper verifies the app signature and creates a ZIP under `release/v<version>/`. Build products are not committed.
 
 `pnpm dev`, `pnpm build` and `pnpm tauri` use `scripts/tauri.mjs`. On macOS it checks Rust and, when necessary, uses an installed Homebrew Z3 library. The renderer build loads its emitted library chunks to check initialization cycles that could otherwise produce a blank window.
 
-Development and test profiles retain file and line information without full debugger symbols or incremental object caches. `src-tauri/target` is rebuildable compiler output and can be removed with `cargo clean`. Installed applications, native configuration, usage records and `release/` archives do not depend on it.
+`pnpm build` uses the workspace Cargo toolchain to store intermediate files in a temporary directory. The build removes that directory when it exits and writes the app bundle to the usual target directory. Set `CARGO_BUILD_BUILD_DIR` when you want to reuse the intermediates across builds. `pnpm check:rust` runs Rustfmt, Clippy and tests in a temporary target directory with the same cleanup.
+
+Development and test profiles retain file and line information without full debugger symbols or incremental object caches. Use `cargo clean --manifest-path src-tauri/Cargo.toml` to clear the standard local Cargo target directory.
 
 ## Source and license
 

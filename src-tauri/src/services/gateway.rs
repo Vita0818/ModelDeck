@@ -1,5 +1,6 @@
 //! HTTP runtime for ModelDeck resources. Client configuration is managed only
-//! by the explicit apply/restore operations in `deck::native`.
+//! by apply/restore operations in `deck::native`, including restoration before
+//! the application quits.
 
 use crate::database::Database;
 use crate::proxy::types::{ProxyServerInfo, ProxyStatus};
@@ -34,7 +35,16 @@ impl GatewayService {
     }
 
     pub async fn start(&self) -> Result<ProxyServerInfo, String> {
+        self.start_with_persistence(true).await
+    }
+
+    pub(crate) async fn start_with_persistence(
+        &self,
+        persist: bool,
+    ) -> Result<ProxyServerInfo, String> {
+        crate::ensure_app_running()?;
         let mut running = self.running.lock().await;
+        crate::ensure_app_running()?;
         if let Some(server) = running.as_ref().filter(|server| !server.task.is_finished()) {
             return Ok(server.info.clone());
         }
@@ -52,15 +62,18 @@ impl GatewayService {
             .await
             .map_err(|error| format!("Cannot start the ModelDeck gateway: {error}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        crate::deck::publish_origin(&config.listen_address, port)?;
-        crate::model_clients::publish_gateway_origin(&config.listen_address, port)?;
+        crate::ensure_app_running()?;
         crate::proxy::http_client::set_proxy_port(port);
-        config.listen_port = port;
-        config.proxy_enabled = true;
-        self.db
-            .update_global_proxy_config(config.clone())
-            .await
-            .map_err(|error| error.to_string())?;
+        if persist {
+            crate::deck::publish_origin(&config.listen_address, port)?;
+            crate::model_clients::publish_gateway_origin(&config.listen_address, port)?;
+            config.listen_port = port;
+            config.proxy_enabled = true;
+            self.db
+                .update_global_proxy_config(config.clone())
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         let info = ProxyServerInfo {
             address: config.listen_address,
             port,
@@ -159,6 +172,12 @@ impl GatewayService {
         self.shutdown(false).await
     }
 
+    pub async fn wait_for_transition(&self) {
+        // Quit reserves the application lifecycle first. Wait for an earlier
+        // startup's config/origin writes before preparing native restoration.
+        drop(self.running.lock().await);
+    }
+
     pub async fn is_running(&self) -> bool {
         self.running.lock().await.is_some()
     }
@@ -190,6 +209,14 @@ mod tests {
             "/v1/responses",
             "/gemini/v1beta/models",
             "/openclaw/v1/chat/completions",
+            "/deck-clients/dsh/v1/models",
+            "/deck-clients/openclaw/v1/models",
+            "/deck-clients/copilot/v1/models",
+            "/deck-clients/copilot-desktop/v1/models",
+            "/model-clients/dsh/v1/models",
+            "/model-clients/openclaw/v1/models",
+            "/model-clients/copilot/v1/models",
+            "/model-clients/copilot-desktop/v1/models",
         ] {
             let result = GatewayService::router()
                 .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())

@@ -75,9 +75,20 @@ impl Provider {
         self.provider_type() == Some("xai_oauth")
     }
 
-    pub fn is_github_copilot(&self) -> bool {
-        self.provider_type() == Some("github_copilot")
-            || self.claude_base_url_contains("githubcopilot.com")
+    fn is_github_copilot(&self) -> bool {
+        use crate::product::{is_copilot_endpoint, is_copilot_provider_type};
+        self.provider_type().is_some_and(is_copilot_provider_type)
+            || self
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.auth_binding.as_ref())
+                .and_then(|binding| binding.auth_provider.as_deref())
+                .is_some_and(is_copilot_provider_type)
+            || self
+                .settings_config
+                .pointer("/env/ANTHROPIC_BASE_URL")
+                .and_then(Value::as_str)
+                .is_some_and(is_copilot_endpoint)
     }
 
     pub fn uses_managed_account_auth(&self) -> bool {
@@ -87,14 +98,14 @@ impl Provider {
             || self.claude_base_url_contains("chatgpt.com/backend-api/codex")
     }
 
-    /// Third-party managed OAuth (xai_oauth, github_copilot, …): the real
+    /// Third-party managed OAuth (xai_oauth): the real
     /// credential is injected per-request by the local proxy, so the card is
     /// keyless by design and its stored config is only an upstream snapshot.
     /// `codex_oauth` is deliberately excluded — the official ChatGPT login
     /// in auth.json IS its credential, so the `requires_openai_auth = true`
     /// fallback is its correct shape, never a legacy leftover.
     pub fn uses_proxy_injected_oauth(&self) -> bool {
-        self.is_xai_oauth() || self.is_github_copilot()
+        self.is_xai_oauth()
     }
 
     /// Whether the provider form's "auth field" was explicitly set to
@@ -351,7 +362,7 @@ pub enum ClaudeDesktopMode {
 }
 
 /// Claude Desktop 本地路由模式下暴露给 Desktop 的安全模型路由。
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClaudeDesktopModelRoute {
     /// 真实上游模型名，只保存在 CC Switch 内部，不写入 Claude Desktop profile。
@@ -362,6 +373,12 @@ pub struct ClaudeDesktopModelRoute {
     /// Claude Desktop 3P 识别的 1M 上下文能力标记。
     #[serde(rename = "supports1m", skip_serializing_if = "Option::is_none")]
     pub supports_1m: Option<bool>,
+    #[serde(rename = "prefer1m", skip_serializing_if = "Option::is_none")]
+    pub prefer_1m: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub behaves_as: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_effort: Option<String>,
 }
 
 /// Codex Responses -> Chat Completions 的 reasoning 能力描述。
@@ -524,8 +541,7 @@ pub struct ProviderMeta {
     /// - "github_copilot": GitHub Copilot 供应商
     #[serde(rename = "providerType", skip_serializing_if = "Option::is_none")]
     pub provider_type: Option<String>,
-    /// GitHub Copilot 关联账号 ID（仅 github_copilot 供应商使用）
-    /// 用于多账号支持，关联到特定的 GitHub 账号
+    /// 历史记录中的 GitHub Copilot 账号 ID。
     #[serde(rename = "githubAccountId", skip_serializing_if = "Option::is_none")]
     pub github_account_id: Option<String>,
 }
@@ -567,8 +583,6 @@ impl ProviderMeta {
     }
 
     /// 解析指定托管认证供应商绑定的账号 ID。
-    ///
-    /// 新版优先读取 authBinding，旧版继续兼容 githubAccountId。
     pub fn managed_account_id_for(&self, auth_provider: &str) -> Option<String> {
         if let Some(binding) = self.auth_binding.as_ref() {
             if binding.source == AuthBindingSource::ManagedAccount
@@ -576,10 +590,6 @@ impl ProviderMeta {
             {
                 return binding.account_id.clone();
             }
-        }
-
-        if auth_provider == "github_copilot" {
-            return self.github_account_id.clone();
         }
 
         None
@@ -898,13 +908,13 @@ mod tests {
     use std::collections::HashMap;
 
     #[test]
-    fn proxy_injected_oauth_excludes_codex_oauth() {
+    fn proxy_injected_oauth_only_applies_to_xai_oauth() {
         let mut provider = Provider::with_id("p".to_string(), "P".to_string(), json!({}), None);
         assert!(!provider.uses_proxy_injected_oauth());
 
         for (provider_type, expected) in [
             ("xai_oauth", true),
-            ("github_copilot", true),
+            ("github_copilot", false),
             // the official ChatGPT login IS this card's credential — its
             // auth.json fallback shape must never be neutralized
             ("codex_oauth", false),

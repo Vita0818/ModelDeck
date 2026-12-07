@@ -156,6 +156,12 @@ async fn handle_profile(
             "Invalid client gateway credential",
         );
     }
+    if crate::product::is_retired_upstream(&profile.endpoint, profile.provider_meta.as_ref()) {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub Copilot upstreams are no longer supported",
+        );
+    }
     let path = path.trim_start_matches("v1/").trim_start_matches("v1beta/");
     if request.method() == axum::http::Method::GET && matches!(path, "models" | "muse-code/models")
     {
@@ -345,10 +351,7 @@ pub(crate) async fn forward(
         Err(_) => return error(StatusCode::BAD_GATEWAY, "Upstream connection failed"),
     };
     if !upstream.status().is_success() {
-        return error(
-            upstream.status(),
-            &format!("Upstream returned HTTP {}", upstream.status().as_u16()),
-        );
+        return super::provider_adapter::upstream_error(upstream).await;
     }
     if !stream {
         let mut data: Value = match upstream.json().await {

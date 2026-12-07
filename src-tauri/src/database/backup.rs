@@ -1175,9 +1175,7 @@ mod tests {
             let temp_dir = tempfile::tempdir().expect("create isolated test home");
             let previous_test_home = std::env::var_os("CC_SWITCH_TEST_HOME");
             std::env::set_var("CC_SWITCH_TEST_HOME", temp_dir.path());
-            // Prevent the Windows legacy-HOME fallback without mutating HOME:
-            // an existing default DB keeps get_app_config_dir() anchored under
-            // CC_SWITCH_TEST_HOME and makes import exercise its safety backup.
+            // Create the live database path so import exercises its safety backup.
             let config_dir = temp_dir.path().join(".cc-switch");
             std::fs::create_dir_all(&config_dir).expect("create isolated config directory");
             std::fs::File::create(config_dir.join("cc-switch.db"))
@@ -2758,37 +2756,6 @@ mod tests {
         assert_eq!(
             safety_provider, "live-before-restore",
             "safety backup must exactly represent the live state being replaced"
-        );
-        Ok(())
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[serial]
-    fn restore_protects_case_variant_source_path_from_retention() -> Result<(), AppError> {
-        let _test_home = TestHomeGuard::new();
-        let _settings = SettingsGuard::with_backup_retain_count(1);
-        let db = Database::init()?;
-        let source_path = db
-            .backup_database_file()?
-            .expect("file-backed database should create a backup");
-        let source_filename = source_path
-            .file_name()
-            .expect("backup should have a filename")
-            .to_string_lossy()
-            .into_owned();
-        let case_variant = format!(
-            "{}.db",
-            source_filename
-                .strip_suffix(".db")
-                .expect("generated backup should use a .db suffix")
-                .to_ascii_uppercase()
-        );
-
-        db.restore_from_backup(&case_variant)?;
-        assert!(
-            source_path.exists(),
-            "retention must recognize a case-variant path as the selected source"
         );
         Ok(())
     }

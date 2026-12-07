@@ -21,6 +21,7 @@ pub async fn get_settings() -> Result<crate::settings::AppSettings, String> {
 
 #[tauri::command]
 pub async fn save_settings(settings: crate::settings::AppSettings) -> Result<bool, String> {
+    crate::ensure_app_running()?;
     let existing = crate::settings::get_settings();
     for (client, before, after) in [
         (
@@ -65,6 +66,7 @@ pub async fn set_app_config_dir_override(
     app: AppHandle,
     path: Option<String>,
 ) -> Result<bool, String> {
+    crate::ensure_app_running()?;
     let previous = crate::app_store::get_app_config_dir_override();
     let changed = previous.as_ref().map(|p| p.to_string_lossy().to_string()) != path;
     if changed && (crate::deck::needs_gateway() || crate::model_clients::needs_gateway()) {
@@ -79,10 +81,15 @@ pub async fn set_app_config_dir_override(
 
 #[tauri::command]
 pub async fn restart_app(app: AppHandle) -> Result<bool, String> {
+    crate::begin_restart()?;
     crate::save_window_state_before_exit(&app);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        crate::cleanup_before_exit(&app).await;
+        if let Err(error) = crate::cleanup_before_restart(&app).await {
+            crate::cancel_restart();
+            log::warn!("ModelDeck restart canceled: {error}");
+            return;
+        }
         app.restart();
     });
     Ok(true)

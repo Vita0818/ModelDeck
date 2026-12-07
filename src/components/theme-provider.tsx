@@ -95,7 +95,7 @@ export function ThemeProvider({
     return () => mediaQuery.removeEventListener("change", handleChange);
   }, [theme]);
 
-  // Sync native window theme (Windows/macOS title bar)
+  // Sync the native window theme.
   useEffect(() => {
     if (typeof window === "undefined") {
       return;

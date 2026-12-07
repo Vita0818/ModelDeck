@@ -1,13 +1,35 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="deck" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#2563eb"/>
-      <stop offset="1" stop-color="#0ea5e9"/>
+    <linearGradient id="background" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#1c3f75"/>
+      <stop offset=".55" stop-color="#14284d"/>
+      <stop offset="1" stop-color="#0b152d"/>
     </linearGradient>
+    <radialGradient id="halo" cx=".48" cy=".38" r=".6">
+      <stop stop-color="#6bb8ff" stop-opacity=".26"/>
+      <stop offset="1" stop-color="#6bb8ff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bottomFace" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#c0b5ff"/>
+      <stop offset="1" stop-color="#7772ed"/>
+    </linearGradient>
+    <linearGradient id="topFace" x1=".05" y1="0" x2=".95" y2="1">
+      <stop stop-color="#d2f9ff"/>
+      <stop offset=".55" stop-color="#82ddfb"/>
+      <stop offset="1" stop-color="#49b4ec"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-30%" width="140%" height="180%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="16"/>
+      <feOffset dy="18"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".36"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <path id="card" d="M 572 195 L 834 344 Q 904 384 834 424 L 572 573 Q 512 607 452 573 L 190 424 Q 120 384 190 344 L 452 195 Q 512 161 572 195 Z"/>
   </defs>
-  <rect x="48" y="48" width="928" height="928" rx="220" fill="#101827"/>
-  <rect x="252" y="220" width="592" height="496" rx="88" fill="#1e3a5f"/>
-  <rect x="196" y="272" width="592" height="496" rx="88" fill="#224f87"/>
-  <rect x="140" y="324" width="592" height="496" rx="88" fill="url(#deck)"/>
-  <path d="M282 660V466L436 596L590 466V660" fill="none" stroke="#fff" stroke-width="62" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="48" y="48" width="928" height="928" rx="280" fill="url(#background)"/>
+  <rect x="48" y="48" width="928" height="928" rx="280" fill="url(#halo)"/>
+  <rect x="49.5" y="49.5" width="925" height="925" rx="278.5" fill="none" stroke="#d7ecff" stroke-opacity=".14" stroke-width="3"/>
+
+  <use href="#card" transform="translate(0 185)" fill="url(#bottomFace)" stroke="#e1d8ff" stroke-opacity=".7" stroke-width="3" filter="url(#shadow)"/>
+  <use href="#card" transform="translate(0 -5)" fill="url(#topFace)" stroke="#effdff" stroke-opacity=".85" stroke-width="3" filter="url(#shadow)"/>
 </svg>

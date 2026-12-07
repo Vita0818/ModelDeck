@@ -7,11 +7,13 @@ use tauri::State;
 
 #[tauri::command]
 pub async fn start_proxy_server(state: State<'_, AppState>) -> Result<ProxyServerInfo, String> {
+    crate::ensure_app_running()?;
     state.proxy_service.start().await
 }
 
 #[tauri::command]
 pub async fn stop_proxy_server(state: State<'_, AppState>) -> Result<(), String> {
+    crate::ensure_app_running()?;
     if crate::deck::needs_gateway() || crate::model_clients::needs_gateway() {
         return Err("Restore the active clients before stopping their shared gateway".into());
     }
@@ -39,6 +41,7 @@ pub async fn update_global_proxy_config(
     state: State<'_, AppState>,
     mut config: GlobalProxyConfig,
 ) -> Result<(), String> {
+    crate::ensure_app_running()?;
     config
         .listen_address
         .parse::<std::net::IpAddr>()

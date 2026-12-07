@@ -8,7 +8,6 @@ pub mod gemini_url;
 pub mod http_client;
 pub(crate) mod json_canonical;
 pub mod providers;
-pub mod session;
 pub(crate) mod sse;
 pub mod thinking_optimizer;
 pub(crate) mod tool_media;

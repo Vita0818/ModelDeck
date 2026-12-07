@@ -1,7 +1,5 @@
 //! ModelDeck's two independent layers: upstream resources and public routes.
 //! Harnesses store references into the graph; native catalogs are projections.
-mod cli;
-mod copilot_desktop;
 mod credentials;
 pub(crate) mod gateway;
 mod migration;
@@ -16,7 +14,7 @@ use std::{collections::HashSet, path::PathBuf, sync::Mutex};
 pub use types::*;
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
-pub const CLIENTS: [&str; 13] = [
+pub const CLIENTS: [&str; 10] = [
     "codex",
     "claude",
     "claude-desktop",
@@ -27,9 +25,6 @@ pub const CLIENTS: [&str; 13] = [
     "muse",
     "opencode",
     "hermes",
-    "dsh",
-    "copilot",
-    "copilot-desktop",
 ];
 pub const LEVELS: [&str; 8] = [
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
@@ -42,12 +37,35 @@ pub fn config_path() -> PathBuf {
 pub fn read_store() -> Result<DeckStore, String> {
     let bytes = std::fs::read(config_path())
         .map_err(|e| format!("Cannot read ModelDeck resources: {e}"))?;
-    let store: DeckStore =
-        serde_json::from_slice(&bytes).map_err(|_| "Invalid ModelDeck resource store")?;
+    decode_store(&bytes)
+}
+
+fn decode_store(bytes: &[u8]) -> Result<DeckStore, String> {
+    let mut store: DeckStore =
+        serde_json::from_slice(bytes).map_err(|_| "Invalid ModelDeck resource store")?;
     if store.schema_version != 1 {
         return Err("Unsupported ModelDeck resource schema".into());
     }
+    retire_unsupported_bindings(&mut store);
     Ok(store)
+}
+
+fn retire_unsupported_bindings(store: &mut DeckStore) {
+    for (current, retired) in [
+        (&mut store.bindings, &mut store.retired_bindings.bindings),
+        (
+            &mut store.active_bindings,
+            &mut store.retired_bindings.active_bindings,
+        ),
+    ] {
+        current.retain(|id, binding| {
+            if CLIENTS.contains(&id.as_str()) {
+                return true;
+            }
+            retired.insert(id.clone(), binding.clone());
+            false
+        });
+    }
 }
 
 fn write_store(store: &DeckStore) -> Result<(), String> {
@@ -62,8 +80,30 @@ pub fn needs_gateway() -> bool {
     read_store().is_ok_and(|s| !s.active_bindings.is_empty())
 }
 
+pub(crate) fn restore_active_for_exit() -> Result<(), String> {
+    let _lock = STORE_LOCK
+        .lock()
+        .map_err(|_| "Resource store lock failed")?;
+    let store = if config_path().exists() {
+        Some(read_store()?)
+    } else {
+        None
+    };
+    let legacy = crate::model_clients::read_store()?;
+    native::restore_all_for_exit(store, legacy)
+}
+
+pub(crate) fn wait_for_native_transition() -> Result<(), String> {
+    drop(
+        STORE_LOCK
+            .lock()
+            .map_err(|_| "Resource store lock failed")?,
+    );
+    Ok(())
+}
+
 pub fn binding_active(client: &str) -> Result<bool, String> {
-    if !config_path().exists() {
+    if !CLIENTS.contains(&client) || !config_path().exists() {
         return Ok(false);
     }
     Ok(read_store()?.active_bindings.contains_key(client))
@@ -74,17 +114,13 @@ pub fn client_protocol(client: &str) -> Option<Protocol> {
         "codex" | "grokbuild" | "muse" => Protocol::OpenaiResponses,
         "claude" | "claude-desktop" => Protocol::Anthropic,
         "antigravity" => Protocol::Gemini,
-        "cursor" | "cursor-agent" | "opencode" | "hermes" | "dsh" | "copilot"
-        | "copilot-desktop" => Protocol::OpenaiChat,
+        "cursor" | "cursor-agent" | "opencode" | "hermes" => Protocol::OpenaiChat,
         _ => return None,
     })
 }
 
 pub fn client_protocols(client: &str) -> Vec<Protocol> {
-    if matches!(
-        client,
-        "opencode" | "hermes" | "dsh" | "copilot" | "copilot-desktop"
-    ) {
+    if matches!(client, "opencode" | "hermes") {
         vec![
             Protocol::Anthropic,
             Protocol::OpenaiChat,
@@ -116,13 +152,10 @@ fn binding_protocol(
         .providers
         .get(&model.provider_id)
         .ok_or("Provider is unavailable")?;
-    let mut candidates = binding
+    let candidates = binding
         .input_protocol
         .map(|p| vec![p])
         .unwrap_or_else(|| client_protocols(client));
-    if matches!(client, "dsh" | "copilot" | "copilot-desktop") && binding.input_protocol.is_none() {
-        candidates.sort_by_key(|input| *input != provider.protocol);
-    }
     candidates
         .into_iter()
         .find(|p| {
@@ -196,10 +229,32 @@ fn public_url(value: &str) -> bool {
     })
 }
 
+pub(super) fn strip_claude_context_suffix(model: &str) -> (&str, bool) {
+    let model = model.trim_end();
+    let end = model.len().saturating_sub("[1m]".len());
+    if model
+        .get(end..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("[1m]"))
+    {
+        (model[..end].trim_end(), true)
+    } else {
+        (model, false)
+    }
+}
+
 pub fn compatible_models(
     store: &DeckStore,
     client: &str,
     endpoint: &ExposedEndpoint,
+) -> Vec<String> {
+    compatible_models_with(store, client, endpoint, |provider| !provider.is_retired())
+}
+
+fn compatible_models_with(
+    store: &DeckStore,
+    client: &str,
+    endpoint: &ExposedEndpoint,
+    allowed: impl Fn(&UpstreamProvider) -> bool,
 ) -> Vec<String> {
     let inputs = client_protocols(client);
     endpoint
@@ -208,7 +263,8 @@ pub fn compatible_models(
         .filter_map(|(alias, route)| {
             let model = store.models.get(&route.model_id)?;
             let provider = store.providers.get(&model.provider_id)?;
-            if !model.tools
+            if !allowed(provider)
+                || !model.tools
                 || !inputs.iter().any(|input| {
                     endpoint.protocols.contains(input)
                         && protocols_compatible(*input, provider.protocol)
@@ -283,16 +339,16 @@ pub fn validate_binding(
         .endpoints
         .get(&binding.endpoint_id)
         .ok_or("The selected endpoint no longer exists")?;
-    let models = compatible_models(store, client, endpoint);
+    // Existing selections can still be restored or changed after a provider is retired.
+    let models = compatible_models_with(store, client, endpoint, |provider| {
+        !applying || !provider.is_retired()
+    });
     let input = binding_protocol(store, client, binding)?;
     if !models.contains(&binding.model) {
         return Err(format!("The selected model is incompatible with {client}"));
     }
     if !binding.utility_model.is_empty() && !models.contains(&binding.utility_model) {
         return Err("The auxiliary model is incompatible with this harness".into());
-    }
-    if matches!(client, "copilot" | "copilot-desktop") && !binding.utility_model.is_empty() {
-        return Err("Copilot does not support a separate auxiliary model selection".into());
     }
     if !binding.utility_model.is_empty() {
         let model = &store.models[&endpoint.routes[&binding.utility_model].model_id];
@@ -461,15 +517,27 @@ pub fn project_profile(
         .map(|alias| {
             let route = &endpoint.routes[&alias];
             let model = &store.models[&route.model_id];
+            let claude_behaves_as = matches!(client, "claude" | "claude-desktop")
+                .then(|| {
+                    model.claude_behaves_as(&alias, store.providers[&model.provider_id].protocol)
+                })
+                .flatten();
             ClientModel {
                 id: alias.clone(),
-                name: alias,
+                name: if matches!(client, "claude" | "claude-desktop")
+                    && !model.name.trim().is_empty()
+                {
+                    model.name.clone()
+                } else {
+                    alias
+                },
                 context: model.context,
                 output: model.output,
                 images: model.images,
                 reasoning: model.reasoning.clone(),
                 default_effort: route.effort.clone(),
                 reasoning_supported: model.reasoning_supported,
+                claude_behaves_as,
             }
         })
         .collect();
@@ -518,16 +586,60 @@ pub fn publish_origin(address: &str, port: u16) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+fn require_native_installation(client: &str, executable: &str) -> Result<(), String> {
+    crate::harnesses::find_installation(client, Some(executable))
+        .map(|_| ())
+        .ok_or_else(|| {
+            if executable.is_empty() {
+                format!("Install {client} before applying its connection")
+            } else {
+                format!("The configured {client} executable or app is missing or unusable")
+            }
+        })
+}
+
 fn view(store: DeckStore) -> DeckView {
+    let mut unavailable_clients = Vec::new();
+    let mut unavailable_active_clients: Vec<String> = Vec::new();
+    for client in CLIENTS {
+        let selected = store
+            .bindings
+            .get(client)
+            .map_or("", |binding| binding.executable.as_str());
+        let unavailable = require_native_installation(client, selected).is_err();
+        if unavailable {
+            unavailable_clients.push(client.into());
+        }
+        if let Some(active) = store.active_bindings.get(client) {
+            let active_unavailable = if active.executable == selected {
+                unavailable
+            } else {
+                require_native_installation(client, &active.executable).is_err()
+            };
+            if active_unavailable {
+                unavailable_active_clients.push(client.into());
+            }
+        }
+    }
     DeckView {
         compatibility: compatibility(&store),
+        retired_provider_ids: store
+            .providers
+            .values()
+            .filter(|provider| provider.is_retired())
+            .map(|provider| provider.id.clone())
+            .collect(),
         commands: store
             .active_bindings
             .keys()
+            .filter(|client| !unavailable_active_clients.contains(*client))
             .filter_map(|client| native::command(client).map(|command| (client.clone(), command)))
             .collect(),
+        unavailable_clients,
+        unavailable_active_clients,
         store,
         origin: origin(),
+        restored_without_backup: false,
     }
 }
 
@@ -590,12 +702,23 @@ pub fn save_deck(mut store: DeckStore, app: tauri::AppHandle) -> Result<DeckView
     let _lock = STORE_LOCK
         .lock()
         .map_err(|_| "Resource store lock failed")?;
+    crate::ensure_app_running()?;
     let previous = read_store()?;
     if store.revision != previous.revision {
         return Err("Resources changed in another window; reload before saving".into());
     }
+    if store.providers.values().any(|provider| {
+        provider.is_retired()
+            && !previous
+                .providers
+                .get(&provider.id)
+                .is_some_and(UpstreamProvider::is_retired)
+    }) {
+        return Err("GitHub Copilot upstreams are no longer supported".into());
+    }
     // Activation and endpoint credentials cannot be changed through a graph edit.
     store.active_bindings = previous.active_bindings;
+    store.retired_bindings = previous.retired_bindings;
     store.migration = previous.migration;
     for (id, endpoint) in &mut store.endpoints {
         endpoint.token = previous
@@ -618,6 +741,10 @@ pub async fn apply_deck_binding(
     state: tauri::State<'_, AppState>,
     app: tauri::AppHandle,
 ) -> Result<serde_json::Value, String> {
+    crate::ensure_app_running()?;
+    if !CLIENTS.contains(&client.as_str()) {
+        return Err("Unknown harness".into());
+    }
     let store = read_store()?;
     if revision != store.revision {
         return Err("Resources changed; reload before applying".into());
@@ -627,6 +754,7 @@ pub async fn apply_deck_binding(
         .get(&client)
         .ok_or("Save a harness selection first")?
         .clone();
+    require_native_installation(&client, &binding.executable)?;
     binding.input_protocol = Some(binding_protocol(&store, &client, &binding)?);
     validate_binding(&store, &client, &binding, true)?;
     // Check upstream credential availability without exposing it to the harness.
@@ -653,10 +781,12 @@ pub async fn apply_deck_binding(
     let _lock = STORE_LOCK
         .lock()
         .map_err(|_| "Resource store lock failed")?;
+    crate::ensure_app_running()?;
     let mut current = read_store()?;
     if current.revision != revision {
         return Err("Resources changed while starting the gateway; apply again".into());
     }
+    require_native_installation(&client, &binding.executable)?;
     let profile = project_profile(&current, &client, &binding, &origin())?;
     let previous = current
         .active_bindings
@@ -669,7 +799,7 @@ pub async fn apply_deck_binding(
     })?;
     crate::tray::refresh_tray_menu(&app);
     Ok(
-        serde_json::json!({"view":view(current),"restartRequired":matches!(client.as_str(),"cursor"|"claude-desktop"|"copilot-desktop"),"command":native::command(&client)}),
+        serde_json::json!({"view":view(current),"restartRequired":matches!(client.as_str(),"cursor"|"claude-desktop"),"command":native::command(&client)}),
     )
 }
 
@@ -679,9 +809,13 @@ pub fn reset_deck_binding(
     revision: u64,
     app: tauri::AppHandle,
 ) -> Result<DeckView, String> {
+    if !CLIENTS.contains(&client.as_str()) {
+        return Err("Unknown harness".into());
+    }
     let _lock = STORE_LOCK
         .lock()
         .map_err(|_| "Resource store lock failed")?;
+    crate::ensure_app_running()?;
     let mut store = read_store()?;
     if revision != store.revision {
         return Err("Resources changed; reload before restoring".into());
@@ -691,9 +825,11 @@ pub fn reset_deck_binding(
     }
     store.active_bindings.remove(&client);
     store.revision += 1;
-    native::restore(&client, || write_store(&store))?;
+    let restored_without_backup = native::restore(&client, || write_store(&store))?;
     crate::tray::refresh_tray_menu(&app);
-    Ok(view(store))
+    let mut result = view(store);
+    result.restored_without_backup = restored_without_backup;
+    Ok(result)
 }
 
 #[cfg(test)]

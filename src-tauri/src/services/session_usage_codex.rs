@@ -31,15 +31,9 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
-#[cfg(windows)]
-use windows_sys::Win32::Storage::FileSystem::{
-    FileIdInfo, GetFileInformationByHandleEx, FILE_ID_INFO,
-};
 
 const CODEX_THREAD_REQUEST_ID_PREFIX: &str = "codex_session:thread-v1";
 
@@ -94,17 +88,11 @@ struct ParentFileStamp {
     device: u64,
     #[cfg(unix)]
     inode: u64,
-    #[cfg(windows)]
-    volume_serial: u64,
-    #[cfg(windows)]
-    file_id: [u8; 16],
 }
 
 impl ParentFileStamp {
     fn from_file(file: &fs::File) -> Option<Self> {
         let metadata = file.metadata().ok()?;
-        #[cfg(windows)]
-        let (volume_serial, file_id) = windows_file_identity(file)?;
         Some(Self {
             modified_nanos: metadata_modified_nanos(&metadata),
             size: metadata.len(),
@@ -112,31 +100,8 @@ impl ParentFileStamp {
             device: metadata.dev(),
             #[cfg(unix)]
             inode: metadata.ino(),
-            #[cfg(windows)]
-            volume_serial,
-            #[cfg(windows)]
-            file_id,
         })
     }
-}
-
-#[cfg(windows)]
-fn windows_file_identity(file: &fs::File) -> Option<(u64, [u8; 16])> {
-    let mut information = FILE_ID_INFO::default();
-    // SAFETY: `file` owns a live handle for this call, and `information` is a
-    // valid writable FILE_ID_INFO buffer of the size passed to Windows.
-    let succeeded = unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            std::ptr::addr_of_mut!(information).cast(),
-            std::mem::size_of::<FILE_ID_INFO>() as u32,
-        )
-    } != 0;
-    succeeded.then_some((
-        information.VolumeSerialNumber,
-        information.FileId.Identifier,
-    ))
 }
 
 #[derive(Debug)]
@@ -1240,7 +1205,7 @@ fn sync_single_codex_file(
     // 检查同步状态
     let (last_modified, last_offset) = get_codex_sync_state(db, file_path, &pass.cursors)?;
 
-    // Windows may keep mtime unchanged while Codex holds its write handle open.
+    // Check the byte offset as file size can change within the same mtime.
     // Legacy cursors have no byte offset: rescan once to catch up and persist it.
     let last_byte_offset = pass.byte_offsets.get(&file_path_str).copied().flatten();
     if file_modified == last_modified && last_byte_offset == i64::try_from(file_size).ok() {
@@ -2767,7 +2732,6 @@ mod tests {
         assert_eq!(replay_caches().lock().unwrap().parent_timelines.len(), 1);
     }
 
-    #[cfg(any(unix, windows))]
     #[test]
     fn test_parent_file_stamp_distinguishes_same_size_same_mtime_files() {
         let temp = tempdir().unwrap();

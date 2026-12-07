@@ -10,6 +10,59 @@ use tauri_plugin_opener::OpenerExt;
 
 pub const TRAY_ID: &str = "modeldeck";
 
+#[cfg(target_os = "macos")]
+pub fn install_application_menu(app: &tauri::AppHandle) -> Result<(), AppError> {
+    use tauri::menu::{AboutMetadata, PredefinedMenuItem, Submenu};
+    let failure = |error: tauri::Error| AppError::Message(error.to_string());
+    let menu = Menu::default(app).map_err(failure)?;
+    let quit = MenuItem::with_id(
+        app,
+        "modeldeck_app_quit",
+        "Quit ModelDeck",
+        true,
+        Some("CmdOrCtrl+Q"),
+    )
+    .map_err(failure)?;
+    let application = Submenu::with_items(
+        app,
+        crate::product::APP_NAME,
+        true,
+        &[
+            &PredefinedMenuItem::about(
+                app,
+                None,
+                Some(AboutMetadata {
+                    name: Some(crate::product::APP_NAME.into()),
+                    version: Some(env!("CARGO_PKG_VERSION").into()),
+                    ..Default::default()
+                }),
+            )
+            .map_err(failure)?,
+            &PredefinedMenuItem::separator(app).map_err(failure)?,
+            &PredefinedMenuItem::services(app, None).map_err(failure)?,
+            &PredefinedMenuItem::separator(app).map_err(failure)?,
+            &PredefinedMenuItem::hide(app, None).map_err(failure)?,
+            &PredefinedMenuItem::hide_others(app, None).map_err(failure)?,
+            &PredefinedMenuItem::show_all(app, None).map_err(failure)?,
+            &PredefinedMenuItem::separator(app).map_err(failure)?,
+            &quit,
+        ],
+    )
+    .map_err(failure)?;
+    // Keep the framework's File/Edit/Window menus and their native shortcuts.
+    // Replace its direct NSApplication terminate: action with a requested quit
+    // so Cmd+Q can await restoration and cancel when it fails.
+    menu.remove_at(0).map_err(failure)?;
+    menu.insert(&application, 0).map_err(failure)?;
+    app.set_menu(menu).map_err(failure)?;
+    app.on_menu_event(|app, event| {
+        if event.id.as_ref() == "modeldeck_app_quit" {
+            app.exit(0);
+        }
+    });
+    Ok(())
+}
+
 fn client_label(client: &str) -> &str {
     match client {
         "claude" => "Claude Code",
@@ -22,9 +75,6 @@ fn client_label(client: &str) -> &str {
         "muse" => "Muse Code",
         "opencode" => "OpenCode",
         "hermes" => "Hermes",
-        "dsh" => "DeepSeek Harness",
-        "copilot" => "GitHub Copilot CLI",
-        "copilot-desktop" => "GitHub Copilot",
         other => other,
     }
 }
@@ -107,13 +157,9 @@ pub fn refresh_tray_menu(app: &tauri::AppHandle) {
 
 pub fn show_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
-        #[cfg(target_os = "windows")]
-        let _ = window.set_skip_taskbar(false);
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
-        #[cfg(target_os = "linux")]
-        crate::linux_fix::nudge_main_window(window);
         #[cfg(target_os = "macos")]
         apply_tray_policy(app, true);
     }

@@ -96,7 +96,9 @@ fn add_profile(
     profile: &ClientProfile,
 ) -> Option<HarnessBinding> {
     let proto = protocol(&profile.protocol)?;
-    if validate_url(&profile.endpoint).is_err() {
+    if validate_url(&profile.endpoint).is_err()
+        || crate::product::is_retired_upstream(&profile.endpoint, profile.provider_meta.as_ref())
+    {
         return None;
     }
     let source_dir = if client == "opencode" {
@@ -157,6 +159,7 @@ fn add_profile(
                 output: model.output,
                 reasoning: Vec::new(),
                 reasoning_supported: model.reasoning_supported,
+                claude_behaves_as: model.claude_behaves_as.clone(),
                 tools: true,
                 images: false,
             });
@@ -236,27 +239,59 @@ fn str_at<'a>(value: &'a Value, paths: &[&str]) -> &'a str {
         .unwrap_or("")
 }
 
-fn limits(value: &Value) -> (u64, u64) {
-    let context = value
-        .pointer("/limit/context")
-        .or_else(|| value.get("context_length"))
-        .or_else(|| value.get("contextWindow"))
-        .and_then(Value::as_u64)
-        .unwrap_or(200_000)
-        .max(1);
-    let output = value
-        .pointer("/limit/output")
-        .or_else(|| value.get("max_output_tokens"))
-        .or_else(|| value.get("maxOutputTokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(8192)
-        .max(1)
-        .min(context);
+fn positive_limit(value: &Value, paths: &[&str]) -> Option<u64> {
+    paths.iter().find_map(|path| {
+        let value = value.pointer(path)?;
+        value
+            .as_u64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|limit| *limit > 0)
+    })
+}
+
+fn limits(value: &Value, long_context: bool) -> (u64, u64) {
+    let context = positive_limit(
+        value,
+        &[
+            "/limit/context",
+            "/context_length",
+            "/contextWindow",
+            "/context_window",
+            "/context",
+            "/max_input_tokens",
+            "/maxInputTokens",
+            "/runtime/max_input_tokens",
+        ],
+    );
+    let output = positive_limit(
+        value,
+        &[
+            "/limit/output",
+            "/max_output_tokens",
+            "/maxOutputTokens",
+            "/max_tokens",
+            "/output",
+            "/runtime/max_output_tokens",
+        ],
+    );
+    let long_context = long_context
+        || ["supports1m", "supports_1m"]
+            .iter()
+            .any(|key| value.get(key).and_then(Value::as_bool) == Some(true));
+    let context = if long_context {
+        context
+            .unwrap_or_default()
+            .max(super::types::CLAUDE_LONG_CONTEXT_TOKENS)
+    } else {
+        context.unwrap_or_else(|| 200_000.max(output.unwrap_or_default()))
+    };
+    let output = output.unwrap_or(8192).min(context);
     (context, output)
 }
 
 fn model(id: &str, value: &Value) -> ClientModel {
-    let (context, output) = limits(value);
+    let (id, long_context) = super::strip_claude_context_suffix(id);
+    let (context, output) = limits(value, long_context);
     let mut reasoning = value
         .get("variants")
         .and_then(Value::as_object)
@@ -289,6 +324,11 @@ fn model(id: &str, value: &Value) -> ClientModel {
         reasoning,
         default_effort: String::new(),
         reasoning_supported: value.get("reasoning").and_then(Value::as_bool),
+        claude_behaves_as: value
+            .get("behavesAs")
+            .or_else(|| value.get("behaves_as"))
+            .and_then(Value::as_str)
+            .and_then(super::types::canonical_claude_model),
     }
 }
 
@@ -401,13 +441,14 @@ fn legacy_profile(client: &str, provider: &Provider) -> Option<ClientProfile> {
             }
         }
     }
-    if base.is_empty() {
+    if base.is_empty() || crate::product::is_copilot_endpoint(&base) {
         return None;
     }
     let mut models = BTreeMap::new();
     if let Some(catalog) = config.get("models").and_then(Value::as_object) {
         for (id, value) in catalog {
-            models.insert(id.clone(), model(id, value));
+            let entry = model(id, value);
+            models.insert(entry.id.clone(), entry);
         }
     }
     for catalog in [config.get("models"), config.pointer("/modelCatalog/models")]
@@ -422,7 +463,8 @@ fn legacy_profile(client: &str, provider: &Provider) -> Option<ClientProfile> {
                 .or_else(|| entry.get("model"))
                 .and_then(Value::as_str)
             {
-                models.insert(id.into(), model(id, entry));
+                let entry = model(id, entry);
+                models.insert(entry.id.clone(), entry);
             }
         }
     }
@@ -432,26 +474,55 @@ fn legacy_profile(client: &str, provider: &Provider) -> Option<ClientProfile> {
                 || name.starts_with("ANTHROPIC_DEFAULT_") && name.ends_with("_MODEL")
             {
                 if let Some(id) = value.as_str().filter(|s| !s.is_empty()) {
-                    models
-                        .entry(id.into())
+                    let (alias, long_context) = super::strip_claude_context_suffix(id);
+                    let entry = models
+                        .entry(alias.into())
                         .or_insert_with(|| model(id, &json!({})));
+                    if long_context {
+                        entry.context = entry.context.max(super::types::CLAUDE_LONG_CONTEXT_TOKENS);
+                    }
                 }
             }
         }
     }
     if let Some(meta) = provider.meta.as_ref() {
-        for route in meta.claude_desktop_model_routes.values() {
+        for (alias, route) in &meta.claude_desktop_model_routes {
             if !route.model.is_empty() {
-                models
-                    .entry(route.model.clone())
+                let (id, long_context) = super::strip_claude_context_suffix(&route.model);
+                let entry = models
+                    .entry(id.to_owned())
                     .or_insert_with(|| model(&route.model, &json!({})));
+                if long_context
+                    || super::strip_claude_context_suffix(alias).1
+                    || route.supports_1m == Some(true)
+                {
+                    entry.context = entry.context.max(super::types::CLAUDE_LONG_CONTEXT_TOKENS);
+                }
+                if entry.claude_behaves_as.is_none() {
+                    entry.claude_behaves_as = route
+                        .behaves_as
+                        .as_deref()
+                        .and_then(super::types::canonical_claude_model)
+                }
+                if let Some(effort) = route.max_effort.as_deref() {
+                    if LEVELS.contains(&effort)
+                        && !entry.reasoning.iter().any(|level| level == effort)
+                    {
+                        entry.reasoning.push(effort.to_owned());
+                    }
+                }
             }
         }
     }
     if !default.is_empty() {
-        models
-            .entry(default.clone())
+        let (id, long_context) = super::strip_claude_context_suffix(&default);
+        let entry = models
+            .entry(id.to_owned())
             .or_insert_with(|| model(&default, &json!({})));
+        if long_context {
+            entry.context = entry.context.max(super::types::CLAUDE_LONG_CONTEXT_TOKENS);
+        }
+        default = id.to_owned();
     }
     if default.is_empty() {
         default = models.keys().next().cloned().unwrap_or_default();
@@ -574,8 +645,10 @@ pub fn import(db: &Database) -> Result<DeckStore, String> {
                             let endpoint = store.endpoints.get_mut(&binding.endpoint_id).unwrap();
                             let old_routes = endpoint.routes.clone();
                             for (alias, route) in &meta.claude_desktop_model_routes {
-                                if let Some(target) = old_routes.get(&route.model) {
-                                    endpoint.routes.insert(alias.clone(), target.clone());
+                                let model = super::strip_claude_context_suffix(&route.model).0;
+                                let (alias, _) = super::strip_claude_context_suffix(alias);
+                                if let Some(target) = old_routes.get(model) {
+                                    endpoint.routes.insert(alias.to_owned(), target.clone());
                                 }
                             }
                             binding.model = endpoint
@@ -636,6 +709,41 @@ pub(super) fn import_profiles(profiles: &[(&str, ClientProfile)]) -> DeckStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_claude_discovery_limits_and_desktop_context_flags_are_preserved() {
+        let mut provider = Provider::with_id(
+            "test".into(),
+            "Legacy".into(),
+            json!({"env":{"ANTHROPIC_BASE_URL":"https://example.test",
+                "ANTHROPIC_MODEL":"claude-opus-5 [1M]"},
+                "models":[{"id":"claude-opus-5","context_length":null,"max_input_tokens":"1050000","max_tokens":128000},
+                {"id":"claude-sonnet-5","runtime":{"max_output_tokens":64000}}]}),
+            None,
+        );
+        provider.meta = Some(serde_json::from_value(json!({
+            "claudeDesktopModelRoutes":{"claude-sonnet-router":{
+                "model":"claude-sonnet-5","supports1m":true,"behavesAs":"anthropic/claude-sonnet-5",
+                "maxEffort":"xhigh"
+            }}
+        })).unwrap());
+        let profile = legacy_profile("claude-desktop", &provider).unwrap();
+        assert_eq!(profile.default_model, "claude-opus-5");
+        let opus = profile
+            .models
+            .iter()
+            .find(|model| model.id == "claude-opus-5")
+            .unwrap();
+        assert_eq!((opus.context, opus.output), (1_050_000, 128_000));
+        let sonnet = profile
+            .models
+            .iter()
+            .find(|model| model.id == "claude-sonnet-5")
+            .unwrap();
+        assert_eq!((sonnet.context, sonnet.output), (1_000_000, 64_000));
+        assert_eq!(sonnet.claude_behaves_as.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(sonnet.reasoning, ["xhigh"]);
+    }
 
     #[test]
     fn migration_preserves_free_tier_names_and_saved_selections() {

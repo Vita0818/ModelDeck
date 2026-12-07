@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import {
+  ChevronRight,
   CircleCheck,
   Copy,
   Loader2,
@@ -35,7 +36,11 @@ import {
   useRestoreBinding,
   useSaveDeck,
 } from "@/lib/query/deck";
-import type { HarnessBinding } from "@/lib/api/deck";
+import {
+  PROTOCOL_LABELS,
+  type ExposedEndpoint,
+  type HarnessBinding,
+} from "@/lib/api/deck";
 import { MODELDECK_CLIENTS, type ClientId } from "@/config/modeldeckClients";
 import type { Route } from "@/components/app/routes";
 
@@ -45,8 +50,6 @@ const EXECUTABLE_CLIENTS: ClientId[] = [
   "antigravity",
   "muse",
   "cursor-agent",
-  "dsh",
-  "copilot",
 ];
 
 const blank = (): HarnessBinding => ({
@@ -74,6 +77,10 @@ export default function HarnessPage({
 
   const saved = view?.store.bindings[client];
   const active = view?.store.activeBindings[client];
+  const activeUnavailable = view?.unavailableActiveClients?.includes(client);
+  const installationUnavailable =
+    view?.unavailableClients?.includes(client) &&
+    (draft.executable ?? "") === (saved?.executable ?? "");
 
   // Re-seed the form whenever the client or the persisted binding changes.
   useEffect(() => {
@@ -83,19 +90,55 @@ export default function HarnessPage({
 
   const meta = MODELDECK_CLIENTS.find((c) => c.id === client);
   const endpoints = useMemo(
-    () => Object.values(view?.store.endpoints ?? {}),
+    () =>
+      Object.values(view?.store.endpoints ?? {}).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      ),
     [view],
   );
   const compatibility = view?.compatibility.filter((c) => c.client === client);
   const selected = compatibility?.find(
     (c) => c.endpointId === draft.endpointId,
   );
-  const models = selected?.models ?? [];
-  const selectedRoute =
-    view?.store.endpoints[draft.endpointId]?.routes[draft.model];
+  const selectedEndpoint = view?.store.endpoints[draft.endpointId];
+  const selectedRoute = selectedEndpoint?.routes[draft.model];
   const selectedModel = selectedRoute
     ? view?.store.models[selectedRoute.modelId]
     : undefined;
+  const selectedProvider = selectedModel
+    ? view?.store.providers[selectedModel.providerId]
+    : undefined;
+  const activeEndpoint = active
+    ? view?.store.endpoints[active.endpointId]
+    : undefined;
+
+  const modelLabel = (endpoint: ExposedEndpoint | undefined, alias: string) => {
+    const route = endpoint?.routes[alias];
+    const resource = route && view?.store.models[route.modelId];
+    return resource?.name.trim() || alias;
+  };
+  const modelOptions = (selected?.models ?? []).map((alias) => ({
+    alias,
+    label: modelLabel(selectedEndpoint, alias),
+  }));
+  const labelCounts = new Map<string, number>();
+  for (const { label } of modelOptions) {
+    labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+  }
+  for (const option of modelOptions) {
+    if (
+      (labelCounts.get(option.label) ?? 0) > 1 &&
+      option.label !== option.alias
+    ) {
+      option.label = `${option.label} · ${option.alias}`;
+    }
+  }
+  modelOptions.sort((a, b) =>
+    a.label.localeCompare(b.label, undefined, { numeric: true }),
+  );
+  const activeModelLabel = active
+    ? modelLabel(activeEndpoint, active.model)
+    : "";
   const busy =
     save.isPending || apply.isPending || restore.isPending || isLoading;
 
@@ -138,9 +181,29 @@ export default function HarnessPage({
   const onRestore = async () => {
     if (!view) return;
     try {
-      await restore.mutateAsync({ client, revision: view.store.revision });
+      const result = await restore.mutateAsync({
+        client,
+        revision: view.store.revision,
+      });
       setCommand("");
-      toast.success(t("deck.restored"));
+      toast.success(
+        t(
+          result.restoredWithoutBackup
+            ? "deck.restoredWithoutBackup"
+            : client === "cursor" || client === "claude-desktop"
+              ? "deck.restoredRestart"
+              : "deck.restored",
+        ),
+      );
+    } catch (e) {
+      toast.error(extractErrorMessage(e));
+    }
+  };
+
+  const onCopy = async (value: string) => {
+    try {
+      await copyText(value);
+      toast.success(t("common.copied"));
     } catch (e) {
       toast.error(extractErrorMessage(e));
     }
@@ -175,7 +238,17 @@ export default function HarnessPage({
 
   if (!endpoints.length) {
     return (
-      <Page title={meta?.name ?? client}>
+      <Page
+        title={meta?.name ?? client}
+        actions={
+          active && (
+            <Button variant="outline" onClick={onRestore} disabled={busy}>
+              <RotateCcw />
+              {t("deck.restoreNative")}
+            </Button>
+          )
+        }
+      >
         <EmptyState
           icon={<Network className="size-5" />}
           title={t("deck.noEndpoints")}
@@ -195,15 +268,19 @@ export default function HarnessPage({
   }
 
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved ?? blank());
-  const launchCommand = command || (active ? view.commands?.[client] : "");
+  const launchCommand = activeUnavailable
+    ? ""
+    : command || (active ? view.commands?.[client] : "");
 
   return (
     <Page
       title={meta?.name ?? client}
       description={
-        active
-          ? t("deck.activeBinding", { model: active.model })
-          : t("deck.notApplied")
+        activeUnavailable
+          ? t("deck.activeBindingUnavailable")
+          : active
+            ? t("deck.activeBinding", { model: activeModelLabel })
+            : t("deck.nativeSelection")
       }
       actions={
         <>
@@ -217,7 +294,10 @@ export default function HarnessPage({
             <Save />
             {t("deck.saveSelection")}
           </Button>
-          <Button onClick={onApply} disabled={busy || !draft.endpointId}>
+          <Button
+            onClick={onApply}
+            disabled={busy || !draft.endpointId || installationUnavailable}
+          >
             {apply.isPending ? <Loader2 className="animate-spin" /> : <Zap />}
             {t("deck.saveAndApply")}
           </Button>
@@ -227,7 +307,7 @@ export default function HarnessPage({
       <section>
         <GroupTitle>{t("deck.connection")}</GroupTitle>
         <Group>
-          <FieldRow label={t("deck.endpoint")}>
+          <FieldRow label={t("deck.endpoint")} htmlFor="deck-endpoint">
             <Select
               value={draft.endpointId}
               onValueChange={(value) =>
@@ -235,7 +315,7 @@ export default function HarnessPage({
               }
               disabled={busy}
             >
-              <SelectTrigger>
+              <SelectTrigger id="deck-endpoint">
                 <SelectValue placeholder={t("deck.selectEndpoint")} />
               </SelectTrigger>
               <SelectContent>
@@ -256,8 +336,9 @@ export default function HarnessPage({
 
           <FieldRow
             label={t("deck.defaultModel")}
+            htmlFor="deck-default-model"
             hint={
-              draft.endpointId && !models.length
+              draft.endpointId && !modelOptions.length
                 ? t("deck.noCompatibleModels")
                 : undefined
             }
@@ -265,15 +346,15 @@ export default function HarnessPage({
             <Select
               value={draft.model}
               onValueChange={(value) => patch({ model: value })}
-              disabled={busy || !models.length}
+              disabled={busy || !modelOptions.length}
             >
-              <SelectTrigger>
+              <SelectTrigger id="deck-default-model">
                 <SelectValue placeholder={t("deck.selectModel")} />
               </SelectTrigger>
               <SelectContent>
-                {models.map((model) => (
-                  <SelectItem key={model} value={model}>
-                    {model}
+                {modelOptions.map(({ alias, label }) => (
+                  <SelectItem key={alias} value={alias}>
+                    {label}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -314,36 +395,87 @@ export default function HarnessPage({
             </div>
           )}
 
-          {!client.startsWith("copilot") && (
-            <FieldRow
-              label={t("deck.utilityModel")}
-              hint={t("deck.utilityModelHint")}
+          <FieldRow
+            label={t("deck.utilityModel")}
+            htmlFor="deck-utility-model"
+            hint={t("deck.utilityModelHint")}
+          >
+            <Select
+              value={draft.utilityModel || "__none__"}
+              onValueChange={(value) =>
+                patch({ utilityModel: value === "__none__" ? "" : value })
+              }
+              disabled={busy || !modelOptions.length}
             >
-              <Select
-                value={draft.utilityModel || "__none__"}
-                onValueChange={(value) =>
-                  patch({ utilityModel: value === "__none__" ? "" : value })
-                }
-                disabled={busy || !models.length}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="__none__">
-                    {t("deck.sameAsDefault")}
+              <SelectTrigger id="deck-utility-model">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__none__">
+                  {t("deck.sameAsDefault")}
+                </SelectItem>
+                {modelOptions.map(({ alias, label }) => (
+                  <SelectItem key={alias} value={alias}>
+                    {label}
                   </SelectItem>
-                  {models.map((model) => (
-                    <SelectItem key={model} value={model}>
-                      {model}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </FieldRow>
+                ))}
+              </SelectContent>
+            </Select>
+          </FieldRow>
+
+          {selectedModel && selectedProvider && (
+            <details key={client} className="group px-3.5 py-2.5 text-sm">
+              <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+                <ChevronRight
+                  aria-hidden="true"
+                  className="size-3.5 group-open:rotate-90"
+                />
+                {t("deck.connectionDetails")}
+              </summary>
+              <dl className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1.5">
+                {[
+                  { label: "deck.modelCallId", value: draft.model },
+                  { label: "deck.utilityCallId", value: draft.utilityModel },
+                ].map(
+                  ({ label, value }) =>
+                    value && (
+                      <Fragment key={label}>
+                        <dt className="text-muted-foreground">{t(label)}</dt>
+                        <dd className="flex min-w-0 items-center gap-2">
+                          <code className="min-w-0 break-all font-mono">
+                            {value}
+                          </code>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            className="shrink-0"
+                            aria-label={t("deck.copyCallId", {
+                              label: t(label),
+                            })}
+                            onClick={() => void onCopy(value)}
+                          >
+                            <Copy />
+                          </Button>
+                        </dd>
+                      </Fragment>
+                    ),
+                )}
+                <dt className="text-muted-foreground">
+                  {t("deck.upstreamProtocol")}
+                </dt>
+                <dd>{PROTOCOL_LABELS[selectedProvider.protocol]}</dd>
+                <dt className="text-muted-foreground">
+                  {t("deck.upstreamUrl")}
+                </dt>
+                <dd className="break-all font-mono">
+                  {selectedProvider.baseUrl}
+                </dd>
+              </dl>
+            </details>
           )}
 
-          {EXECUTABLE_CLIENTS.includes(client) && (
+          {(EXECUTABLE_CLIENTS.includes(client) || saved?.executable) && (
             <FieldRow
               label={t("deck.executable")}
               hint={t("deck.executableHint")}
@@ -357,11 +489,13 @@ export default function HarnessPage({
             </FieldRow>
           )}
         </Group>
+        {installationUnavailable && (
+          <GroupFooter className="text-warning">
+            {t("deck.installBeforeApply")}
+          </GroupFooter>
+        )}
         {selected?.issue && (
           <GroupFooter className="text-warning">{selected.issue}</GroupFooter>
-        )}
-        {client === "copilot-desktop" && (
-          <GroupFooter>{t("deck.copilotDesktopHint")}</GroupFooter>
         )}
       </section>
 
@@ -377,40 +511,29 @@ export default function HarnessPage({
                 variant="ghost"
                 size="icon-sm"
                 aria-label={t("common.copy")}
-                onClick={() => {
-                  void copyText(launchCommand);
-                  toast.success(t("common.copied"));
-                }}
+                onClick={() => void onCopy(launchCommand)}
               >
                 <Copy />
               </Button>
             </div>
           </Group>
-          <GroupFooter>
-            {t(
-              client === "dsh"
-                ? "deck.dshLaunchHint"
-                : client === "copilot"
-                  ? "deck.copilotLaunchHint"
-                  : "deck.launchCommandHint",
-            )}
-          </GroupFooter>
+          <GroupFooter>{t("deck.launchCommandHint")}</GroupFooter>
         </section>
       )}
 
-      {active && (
+      {active && !activeUnavailable && (
         <section>
           <GroupTitle>{t("deck.appliedState")}</GroupTitle>
           <Group>
             <div className="flex items-center gap-2.5 px-3.5 py-2.5 text-base">
               <CircleCheck className="size-4 shrink-0 text-success" />
               <span className="min-w-0 flex-1 truncate">
-                {view.store.endpoints[active.endpointId]?.name ??
-                  active.endpointId}
+                {activeEndpoint?.name ?? active.endpointId}
               </span>
-              <Badge variant="secondary">{active.model}</Badge>
+              <Badge variant="secondary">{activeModelLabel}</Badge>
             </div>
           </Group>
+          <GroupFooter>{t("deck.restoreNativeHint")}</GroupFooter>
         </section>
       )}
     </Page>

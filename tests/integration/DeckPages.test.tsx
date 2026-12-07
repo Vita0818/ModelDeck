@@ -70,6 +70,48 @@ describe("deck pages render", () => {
     expect(await screen.findByDisplayValue("Private provider")).toBeTruthy();
   });
 
+  it("edits model effort levels and resets route defaults that use a removed level", async () => {
+    const fixture = deckFixture();
+    invokeMock.mockImplementation(
+      async (command: string, args?: { store: typeof fixture.store }) => {
+        if (command === "get_deck") return fixture;
+        if (command === "save_deck")
+          return { ...fixture, store: { ...args!.store, revision: 1 } };
+        return null;
+      },
+    );
+    const { default: P } = await import("@/components/deck/ProvidersPage");
+    wrap(<P />);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Private model/ }),
+    );
+    fireEvent.click(screen.getByRole("checkbox", { name: "max" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "medium" }));
+    fireEvent.click(screen.getByRole("button", { name: "deck.saveResources" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        "save_deck",
+        expect.objectContaining({
+          store: expect.objectContaining({
+            models: expect.objectContaining({
+              resource: expect.objectContaining({
+                reasoning: ["high", "medium"],
+              }),
+            }),
+            endpoints: expect.objectContaining({
+              entry: expect.objectContaining({
+                routes: {
+                  coding: { modelId: "resource", effort: "high" },
+                  "claude-sonnet-5": { modelId: "resource", effort: "" },
+                },
+              }),
+            }),
+          }),
+        }),
+      ),
+    );
+  });
+
   it("lets a migrated environment credential switch to a stored key and save", async () => {
     const fixture = deckFixture();
     fixture.store.providers.upstream.apiKey = "";
@@ -147,12 +189,72 @@ describe("deck pages render", () => {
     expect(await screen.findByRole("table")).toBeTruthy();
   });
 
-  it("harness page shows the selection", async () => {
+  it("shows the model name and lets users copy its route ID from the details", async () => {
     const { default: P } = await import("@/components/deck/HarnessPage");
     wrap(<P client="codex" onNavigate={() => {}} />);
     expect(
       await screen.findByRole("heading", { name: "Codex CLI" }),
     ).toBeTruthy();
+    const model = await screen.findByRole("combobox", {
+      name: "deck.defaultModel",
+    });
+    expect(model).toHaveTextContent("Private model");
+    expect(model).not.toHaveTextContent("coding");
+
+    const details = screen.getByText("deck.connectionDetails");
+    expect(details.closest("details")).not.toHaveAttribute("open");
+    fireEvent.click(details);
+    expect(details.closest("details")).toHaveAttribute("open");
+    expect(screen.getByText("OpenAI Chat Completions")).toBeVisible();
+    expect(screen.getByText("https://private-upstream.test/v1")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "deck.copyCallId" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("copy_text_to_clipboard", {
+        text: "coding",
+      }),
+    );
+  });
+
+  it("distinguishes aliases with the same model name and saves the chosen route", async () => {
+    const fixture = deckFixture();
+    fixture.compatibility
+      .find((item) => item.client === "codex")
+      ?.models.push("claude-sonnet-5");
+    invokeMock.mockImplementation(
+      async (command: string, args?: { store: typeof fixture.store }) => {
+        if (command === "get_deck") return fixture;
+        if (command === "save_deck")
+          return { ...fixture, store: { ...args!.store, revision: 1 } };
+        return null;
+      },
+    );
+    const { default: P } = await import("@/components/deck/HarnessPage");
+    wrap(<P client="codex" onNavigate={() => {}} />);
+    const utility = await screen.findByRole("combobox", {
+      name: "deck.utilityModel",
+    });
+    fireEvent.click(utility);
+    fireEvent.click(
+      await screen.findByRole("option", {
+        name: "Private model · claude-sonnet-5",
+      }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "deck.saveSelection" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        "save_deck",
+        expect.objectContaining({
+          store: expect.objectContaining({
+            bindings: expect.objectContaining({
+              codex: expect.objectContaining({
+                model: "coding",
+                utilityModel: "claude-sonnet-5",
+              }),
+            }),
+          }),
+        }),
+      ),
+    );
   });
 
   it("shows the selected model context, output limit and actual route tier", async () => {
@@ -307,6 +409,42 @@ describe("deck pages render", () => {
     // Hidden by default, revealed on demand -- but present, which the old
     // panel never showed even though Cursor needs it.
     expect(await screen.findByDisplayValue("gateway-only-token")).toBeTruthy();
+  });
+
+  it("marks an old Copilot route as retired and excludes its model from other routes", async () => {
+    const fixture = deckFixture();
+    fixture.retiredProviderIds = ["retired"];
+    fixture.store.providers.retired = {
+      ...fixture.store.providers.upstream,
+      id: "retired",
+      name: "GitHub Copilot",
+    };
+    fixture.store.models.retired = {
+      ...fixture.store.models.resource,
+      id: "retired",
+      providerId: "retired",
+      name: "Old Copilot model",
+    };
+    fixture.store.endpoints.entry.routes.legacy = {
+      modelId: "retired",
+      effort: "",
+    };
+    invokeMock.mockResolvedValue(fixture);
+
+    const { default: P } = await import("@/components/deck/EndpointsPage");
+    wrap(<P />);
+    expect(
+      await screen.findByRole("combobox", { name: "deck.selectModel: legacy" }),
+    ).toHaveTextContent("deck.upstreamRetired");
+    fireEvent.click(
+      screen.getByRole("combobox", { name: "deck.selectModel: coding" }),
+    );
+    expect(
+      await screen.findByRole("option", { name: /Private model/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("option", { name: /Old Copilot model/ }),
+    ).not.toBeInTheDocument();
   });
 
   it("marks a model missing its limits as incomplete", async () => {

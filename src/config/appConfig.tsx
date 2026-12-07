@@ -49,18 +49,9 @@ export function isProxyAppId(appId: string): appId is ProxyAppId {
   return (PROXY_APP_IDS as string[]).includes(appId);
 }
 
-export type AdditiveAppId = Extract<
-  AppId,
-  "opencode" | "openclaw" | "hermes" | "pi" | "mcode"
->;
+export type AdditiveAppId = Extract<AppId, "opencode" | "hermes">;
 
-export const ADDITIVE_APP_IDS: AdditiveAppId[] = [
-  "mcode",
-  "opencode",
-  "openclaw",
-  "hermes",
-  "pi",
-];
+export const ADDITIVE_APP_IDS: AdditiveAppId[] = ["opencode", "hermes"];
 
 export function isAdditiveAppId(appId: string): appId is AdditiveAppId {
   return (ADDITIVE_APP_IDS as string[]).includes(appId);

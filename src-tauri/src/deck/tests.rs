@@ -48,51 +48,81 @@ pub(super) fn fixture() -> DeckStore {
 }
 
 #[test]
-fn new_clients_project_supported_protocols_and_keep_commands_after_reloading() {
-    for client in ["dsh", "copilot", "copilot-desktop"] {
-        for protocol in [
-            Protocol::OpenaiChat,
-            Protocol::OpenaiResponses,
-            Protocol::Anthropic,
-            Protocol::Gemini,
-        ] {
-            let mut store = fixture();
-            store.providers.get_mut("upstream").unwrap().protocol = protocol;
-            store.models.get_mut("resource").unwrap().images = true;
-            let binding = HarnessBinding {
-                endpoint_id: "entry".into(),
-                model: "coding".into(),
-                ..Default::default()
-            };
-            let profile =
-                project_profile(&store, client, &binding, "http://127.0.0.1:15721").unwrap();
-            assert!(client_protocols(client)
-                .iter()
-                .any(|p| p.as_str() == profile.protocol));
-            if protocol != Protocol::Gemini {
-                assert_eq!(profile.protocol, protocol.as_str());
-            }
-            assert!(profile.models.iter().all(|m| m.images));
-            assert!(view(store.clone()).commands.is_empty());
-            store.active_bindings.insert(client.into(), binding);
-            if client == "copilot-desktop" {
-                assert!(!view(store).commands.contains_key(client));
-            } else {
-                assert!(view(store).commands[client].contains(&format!("bin/{client}")));
-            }
-        }
-    }
-    let store = fixture();
+fn removed_bindings_are_preserved_inert_without_blocking_other_clients() {
+    let mut original = fixture();
     let binding = HarnessBinding {
         endpoint_id: "entry".into(),
         model: "coding".into(),
-        utility_model: "claude-sonnet-5".into(),
         ..Default::default()
     };
-    assert!(validate_binding(&store, "dsh", &binding, true).is_ok());
-    assert!(validate_binding(&store, "copilot", &binding, true)
-        .unwrap_err()
-        .contains("auxiliary"));
+    let retired = ["dsh", "openclaw", "copilot", "copilot-desktop"];
+    for id in retired.into_iter().chain(["codex"]) {
+        original.bindings.insert(id.into(), binding.clone());
+        original.active_bindings.insert(id.into(), binding.clone());
+    }
+    let bytes = serde_json::to_vec(&original).unwrap();
+    let mut migrated = decode_store(&bytes).unwrap();
+    for id in retired {
+        assert!(!CLIENTS.contains(&id));
+        assert!(client_protocols(id).is_empty());
+        assert!(native::command(id).is_none());
+        assert!(!migrated.bindings.contains_key(id));
+        assert!(!migrated.active_bindings.contains_key(id));
+        assert_eq!(migrated.retired_bindings.bindings[id], binding);
+        assert_eq!(migrated.retired_bindings.active_bindings[id], binding);
+        assert!(validate_binding(&migrated, id, &binding, true).is_err());
+    }
+    assert_eq!(migrated.bindings["codex"], binding);
+    assert_eq!(migrated.active_bindings["codex"], binding);
+    validate(&migrated).unwrap();
+
+    // Retired references must not prevent later removal of the old endpoint.
+    migrated.bindings.clear();
+    migrated.active_bindings.clear();
+    migrated.endpoints.clear();
+    validate(&migrated).unwrap();
+    let reread = decode_store(&serde_json::to_vec(&migrated).unwrap()).unwrap();
+    for id in retired {
+        assert_eq!(reread.retired_bindings.bindings[id], binding);
+        assert_eq!(reread.retired_bindings.active_bindings[id], binding);
+    }
+}
+
+#[test]
+fn unavailable_clients_keep_their_selections_and_lose_stale_launch_commands() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("removed-muse");
+    let replacement = temp.path().join("muse");
+    std::fs::write(&replacement, b"#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut store = fixture();
+    let active = HarnessBinding {
+        endpoint_id: "entry".into(),
+        model: "coding".into(),
+        executable: missing.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let saved = HarnessBinding {
+        executable: replacement.to_string_lossy().into_owned(),
+        ..active.clone()
+    };
+    store.bindings.insert("muse".into(), saved.clone());
+    store.active_bindings.insert("muse".into(), active.clone());
+
+    assert!(require_native_installation("muse", &active.executable).is_err());
+    assert!(require_native_installation("muse", &saved.executable).is_ok());
+    let view = view(store);
+    assert_eq!(view.store.active_bindings["muse"], active);
+    assert_eq!(view.store.bindings["muse"], saved);
+    assert!(view
+        .unavailable_active_clients
+        .iter()
+        .any(|id| id == "muse"));
+    assert!(!view.unavailable_clients.iter().any(|id| id == "muse"));
+    assert!(!view.commands.contains_key("muse"));
 }
 
 #[test]
@@ -145,8 +175,6 @@ fn shared_model_changes_reach_every_projection() {
         "antigravity",
         "opencode",
         "hermes",
-        "dsh",
-        "copilot",
     ] {
         assert_eq!(
             project_profile(&store, client, &binding, "http://localhost:15721")

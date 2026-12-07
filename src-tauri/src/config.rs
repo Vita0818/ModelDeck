@@ -6,19 +6,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::AppError;
 
-/// 获取用户主目录，带回退和日志
-///
-/// ## Windows 注意事项
-///
-/// - `dirs::home_dir()` 在 Windows 上使用 `SHGetKnownFolderPath(FOLDERID_Profile)`，
-///   返回的是真实用户目录（类似 `C:\\Users\\Alice`），与 v3.10.2 行为一致。
-/// - 不要直接使用 `HOME` 环境变量：它可能由 Git/Cygwin/MSYS 等第三方工具注入，
-///   且不一定等于用户目录，可能导致 `.cc-switch/cc-switch.db` 路径变化，从而“看起来像数据丢失”。
-///
-/// ## 测试隔离
-///
-/// 为了让 Windows CI/本地测试能稳定隔离真实用户数据，可通过 `CC_SWITCH_TEST_HOME`
-/// 显式覆盖 home dir（仅用于测试/调试场景）。
+/// 获取用户主目录。测试可以用 `CC_SWITCH_TEST_HOME` 隔离配置。
 pub fn get_home_dir() -> PathBuf {
     if let Ok(home) = std::env::var("CC_SWITCH_TEST_HOME") {
         let trimmed = home.trim();
@@ -40,104 +28,6 @@ pub fn get_claude_config_dir() -> PathBuf {
     }
 
     get_home_dir().join(".claude")
-}
-
-#[cfg(windows)]
-fn derive_wsl_default_mcp_path(dir: &Path) -> Option<PathBuf> {
-    use std::path::Prefix;
-
-    let normalized = normalize_path_lexically(dir);
-    let mut components = normalized.components();
-    let prefix = match components.next()? {
-        Component::Prefix(prefix) => prefix,
-        _ => return None,
-    };
-
-    let server = match prefix.kind() {
-        Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => server.to_string_lossy(),
-        _ => return None,
-    };
-
-    if !server.eq_ignore_ascii_case("wsl$") && !server.eq_ignore_ascii_case("wsl.localhost") {
-        return None;
-    }
-
-    let mut parts = Vec::new();
-    for component in components {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
-            Component::ParentDir | Component::Prefix(_) => return None,
-        }
-    }
-
-    let is_wsl_home_default =
-        parts.len() == 3 && parts[0] == "home" && !parts[1].is_empty() && parts[2] == ".claude";
-    let is_wsl_root_default = parts.len() == 2 && parts[0] == "root" && parts[1] == ".claude";
-
-    if is_wsl_home_default || is_wsl_root_default {
-        return normalized
-            .parent()
-            .map(|parent| parent.join(".claude.json"));
-    }
-
-    None
-}
-
-/// Derive the WSL-side home directory from a WSL UNC path inside a user's
-/// home: `\\wsl$\<distro>\home\<user>\...` -> `\\wsl$\<distro>\home\<user>`,
-/// and `\\wsl.localhost\<distro>\root\...` -> `\\wsl.localhost\<distro>\root`.
-/// Returns None for non-WSL paths and for WSL paths outside a home directory
-/// (e.g. `\\wsl$\<distro>\etc`), where no home can be derived safely.
-#[cfg(windows)]
-pub(crate) fn derive_wsl_home_dir(dir: &Path) -> Option<PathBuf> {
-    use std::path::Prefix;
-
-    let normalized = normalize_path_lexically(dir);
-    let mut components = normalized.components();
-    let prefix = match components.next()? {
-        Component::Prefix(prefix) => prefix,
-        _ => return None,
-    };
-
-    let server = match prefix.kind() {
-        Prefix::UNC(server, _) | Prefix::VerbatimUNC(server, _) => server.to_string_lossy(),
-        _ => return None,
-    };
-
-    if !server.eq_ignore_ascii_case("wsl$") && !server.eq_ignore_ascii_case("wsl.localhost") {
-        return None;
-    }
-
-    let mut parts = Vec::new();
-    for component in components {
-        match component {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(part) => parts.push(part.to_string_lossy().to_string()),
-            Component::ParentDir | Component::Prefix(_) => return None,
-        }
-    }
-
-    let home_len = match parts.as_slice() {
-        [home, user, ..] if home == "home" && !user.is_empty() => 2,
-        [root, ..] if root == "root" => 1,
-        _ => return None,
-    };
-
-    // Rebuild prefix + root + the first `home_len` components.
-    let mut home_dir = PathBuf::new();
-    let mut normal_seen = 0usize;
-    for component in normalized.components() {
-        match component {
-            Component::Prefix(_) | Component::RootDir => home_dir.push(component.as_os_str()),
-            Component::Normal(_) if normal_seen < home_len => {
-                home_dir.push(component.as_os_str());
-                normal_seen += 1;
-            }
-            _ => break,
-        }
-    }
-    Some(home_dir)
 }
 
 /// 获取 Claude Code 主配置文件路径
@@ -162,34 +52,7 @@ pub fn get_app_config_dir() -> PathBuf {
         return custom;
     }
 
-    let default_dir = get_home_dir().join(".cc-switch");
-
-    // 兼容 v3.10.3：当用户环境存在 `HOME` 且与真实用户目录不同，
-    // v3.10.3 可能在 `HOME/.cc-switch/` 下创建/使用了数据库。
-    // 这里仅在“默认位置没有数据库”时回退到旧位置，避免再次出现“供应商消失”问题，
-    // 同时也避免新安装因为 `HOME` 被设置而写入非预期路径。
-    #[cfg(windows)]
-    {
-        let default_db = default_dir.join("cc-switch.db");
-        if !default_db.exists() {
-            if let Ok(home_env) = std::env::var("HOME") {
-                let trimmed = home_env.trim();
-                if !trimmed.is_empty() {
-                    let legacy_dir = PathBuf::from(trimmed).join(".cc-switch");
-                    if legacy_dir.join("cc-switch.db").exists() {
-                        log::info!(
-                            "Detected v3.10.3 legacy database at {}, using it instead of {}",
-                            legacy_dir.display(),
-                            default_dir.display()
-                        );
-                        return legacy_dir;
-                    }
-                }
-            }
-        }
-    }
-
-    default_dir
+    get_home_dir().join(".cc-switch")
 }
 
 /// 获取应用配置文件路径
@@ -295,9 +158,6 @@ fn atomic_write_with_unix_mode(
     data: &[u8],
     unix_mode: Option<u32>,
 ) -> Result<(), AppError> {
-    #[cfg(not(unix))]
-    let _ = unix_mode;
-
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| AppError::io(parent, e))?;
     }
@@ -364,93 +224,12 @@ fn atomic_write_with_unix_mode(
         }
     }
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::{
-            Foundation::ERROR_NOT_SUPPORTED, Storage::FileSystem::ReplaceFileW,
-        };
-
-        let replaced: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let replacement: Vec<u16> = tmp
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut completed = false;
-        let mut last_error = None;
-
-        for _ in 0..3 {
-            // SAFETY: both path buffers are NUL-terminated UTF-16 and remain alive for the
-            // duration of the call. Backup, exclusion, and reserved pointers are intentionally null.
-            let replaced_ok = unsafe {
-                ReplaceFileW(
-                    replaced.as_ptr(),
-                    replacement.as_ptr(),
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null(),
-                    std::ptr::null(),
-                )
-            };
-            if replaced_ok != 0 {
-                completed = true;
-                break;
-            }
-
-            let replace_error = std::io::Error::last_os_error();
-            // WSL UNC paths reject ReplaceFileW with ERROR_NOT_SUPPORTED (50).
-            // std::fs::rename uses a different replace-existing API on Windows.
-            let replace_not_supported =
-                replace_error.raw_os_error() == Some(ERROR_NOT_SUPPORTED as i32);
-            if replace_error.kind() != std::io::ErrorKind::NotFound && !replace_not_supported {
-                last_error = Some(replace_error);
-                break;
-            }
-
-            match fs::rename(&tmp, path) {
-                Ok(()) => {
-                    completed = true;
-                    break;
-                }
-                Err(source)
-                    if matches!(
-                        source.kind(),
-                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    last_error = Some(source);
-                }
-                Err(source) => {
-                    last_error = Some(source);
-                    break;
-                }
-            }
-        }
-
-        if !completed {
-            let source = last_error.unwrap_or_else(std::io::Error::last_os_error);
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::IoContext {
-                context: format!("原子替换失败: {} -> {}", tmp.display(), path.display()),
-                source,
-            });
-        }
-    }
-
-    #[cfg(not(windows))]
-    {
-        if let Err(source) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(AppError::IoContext {
-                context: format!("原子替换失败: {} -> {}", tmp.display(), path.display()),
-                source,
-            });
-        }
+    if let Err(source) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(AppError::IoContext {
+            context: format!("原子替换失败: {} -> {}", tmp.display(), path.display()),
+            source,
+        });
     }
     Ok(())
 }
@@ -501,94 +280,6 @@ mod tests {
     fn atomic_write_replaces_existing_file() {
         let dir = tempfile::tempdir().unwrap();
         assert_atomic_write_replaces_existing_file(dir.path());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn atomic_write_preserves_destination_when_windows_replace_fails() {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.json");
-        std::fs::write(&path, b"old contents").unwrap();
-        let held_file = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .open(&path)
-            .unwrap();
-
-        let result = atomic_write(&path, b"new contents");
-
-        assert!(result.is_err());
-        drop(held_file);
-        assert_eq!(std::fs::read(&path).unwrap(), b"old contents");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires CC_SWITCH_WSL_TEST_DIR to point to a WSL2 UNC directory"]
-    fn atomic_write_replaces_existing_wsl_unc_file() {
-        let root = PathBuf::from(
-            std::env::var_os("CC_SWITCH_WSL_TEST_DIR").expect("CC_SWITCH_WSL_TEST_DIR must be set"),
-        );
-        let home = get_home_dir();
-        let temp = std::env::temp_dir();
-        for (name, path) in [
-            ("test root", root.as_path()),
-            ("test home", home.as_path()),
-            ("temporary directory", temp.as_path()),
-        ] {
-            let unc = path.to_string_lossy();
-            assert!(
-                unc.starts_with(r"\\wsl.localhost\") || unc.starts_with(r"\\wsl$\"),
-                "expected {name} to be a WSL UNC path, got {unc}"
-            );
-            assert!(
-                path.starts_with(&root),
-                "expected {name} to be under {}, got {unc}",
-                root.display()
-            );
-        }
-
-        let dir = tempfile::Builder::new()
-            .prefix("atomic-write-contract-")
-            .tempdir_in(&root)
-            .unwrap();
-        assert_atomic_write_replaces_existing_file(dir.path());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn derive_wsl_home_dir_from_opencode_config_dir() {
-        let dir = PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\home\travis\.config\opencode");
-        let home = derive_wsl_home_dir(&dir).expect("WSL home should be derived");
-        assert_eq!(
-            home,
-            PathBuf::from(r"\\wsl.localhost\Ubuntu-26.04\home\travis")
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn derive_wsl_home_dir_supports_wsl_dollar_and_root() {
-        let dir = PathBuf::from(r"\\wsl$\Ubuntu\root\.config\opencode");
-        let home = derive_wsl_home_dir(&dir).expect("WSL root home should be derived");
-        assert_eq!(home, PathBuf::from(r"\\wsl$\Ubuntu\root"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn derive_wsl_home_dir_rejects_non_home_and_non_wsl_paths() {
-        assert_eq!(
-            derive_wsl_home_dir(&PathBuf::from(r"\\wsl$\Ubuntu\etc\opencode")),
-            None
-        );
-        assert_eq!(
-            derive_wsl_home_dir(&PathBuf::from(r"C:\Users\travis\.config\opencode")),
-            None
-        );
     }
 
     #[test]

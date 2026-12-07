@@ -1,8 +1,7 @@
 import { useTranslation } from "react-i18next";
 import type { SettingsFormState } from "@/hooks/useSettings";
-import { AppWindow, EyeOff, Minimize2, Power } from "lucide-react";
+import { EyeOff, Minimize2, Power } from "lucide-react";
 import { ToggleRow } from "@/components/ui/toggle-row";
-import { isLinux } from "@/lib/platform";
 
 interface WindowSettingsProps {
   settings: SettingsFormState;
@@ -37,15 +36,6 @@ export function WindowSettings({ settings, onChange }: WindowSettingsProps) {
         checked={!!settings.minimizeToTrayOnClose}
         onCheckedChange={(value) => onChange({ minimizeToTrayOnClose: value })}
       />
-      {isLinux() && (
-        <ToggleRow
-          icon={<AppWindow className="size-4" />}
-          title={t("settings.useAppWindowControls")}
-          description={t("settings.useAppWindowControlsDescription")}
-          checked={!!settings.useAppWindowControls}
-          onCheckedChange={(value) => onChange({ useAppWindowControls: value })}
-        />
-      )}
     </>
   );
 }

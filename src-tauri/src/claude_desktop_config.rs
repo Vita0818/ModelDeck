@@ -2,9 +2,7 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[cfg(any(target_os = "macos", windows, target_os = "linux"))]
-use crate::config::get_home_dir;
-use crate::config::{atomic_write, delete_file, read_json_file, write_json_file};
+use crate::config::{atomic_write, delete_file, get_home_dir, read_json_file, write_json_file};
 use crate::database::Database;
 use crate::database::CLAUDE_DESKTOP_OFFICIAL_PROVIDER_ID;
 use crate::error::AppError;
@@ -13,9 +11,7 @@ use crate::provider::{ClaudeDesktopMode, Provider};
 pub const PROFILE_ID: &str = "00000000-0000-4000-8000-000000157210";
 pub const PROFILE_NAME: &str = "ModelDeck";
 
-#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 const CONFIG_FILE: &str = "claude_desktop_config.json";
-#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 const CONFIG_LIBRARY_DIR: &str = "configLibrary";
 
 /// Claude Desktop 模型菜单识别的 route ID 前缀。
@@ -52,25 +48,28 @@ struct InferenceModelSpec {
     name: String,
     label_override: Option<String>,
     supports_1m: bool,
+    prefer_1m: bool,
+    behaves_as: Option<String>,
+    max_effort: Option<String>,
 }
 
 pub fn apply_provider(db: &Database, provider: &Provider) -> Result<(), AppError> {
-    let paths = current_platform_paths()?;
+    let paths = macos_paths_from_home(&get_home_dir());
     apply_provider_to_paths(db, provider, &paths)
 }
 
-pub fn get_config_library_path() -> Result<PathBuf, AppError> {
-    Ok(current_platform_paths()?.config_library_path)
+pub fn get_config_library_path() -> PathBuf {
+    macos_paths_from_home(&get_home_dir()).config_library_path
 }
 
-pub(crate) fn managed_file_paths() -> Result<Vec<PathBuf>, AppError> {
-    let paths = current_platform_paths()?;
-    Ok(vec![
+pub(crate) fn managed_file_paths() -> Vec<PathBuf> {
+    let paths = macos_paths_from_home(&get_home_dir());
+    vec![
         paths.normal_config_path,
         paths.threep_config_path,
         paths.profile_path,
         paths.meta_path,
-    ])
+    ]
 }
 
 pub fn is_official_provider(provider: &Provider) -> bool {
@@ -105,13 +104,26 @@ pub fn is_claude_safe_model_id(model: &str) -> bool {
 }
 
 fn inference_model_json(spec: &InferenceModelSpec) -> Value {
-    if spec.supports_1m || spec.label_override.is_some() {
+    if spec.supports_1m
+        || spec.label_override.is_some()
+        || spec.behaves_as.is_some()
+        || spec.max_effort.is_some()
+    {
         let mut item = json!({ "name": spec.name });
         if let Some(label_override) = spec.label_override.as_deref() {
             item["labelOverride"] = json!(label_override);
         }
         if spec.supports_1m {
             item["supports1m"] = json!(true);
+            if spec.prefer_1m {
+                item["prefer1m"] = json!(true);
+            }
+        }
+        if let Some(behaves_as) = &spec.behaves_as {
+            item["behavesAs"] = json!(behaves_as);
+        }
+        if let Some(max_effort) = &spec.max_effort {
+            item["maxEffort"] = json!(max_effort);
         }
         item
     } else {
@@ -281,6 +293,9 @@ fn direct_inference_model_specs(provider: &Provider) -> Result<Vec<InferenceMode
                 .filter(|value| !value.is_empty())
                 .map(str::to_string),
             supports_1m,
+            prefer_1m: route.prefer_1m.unwrap_or(false),
+            behaves_as: route.behaves_as.clone(),
+            max_effort: route.max_effort.clone(),
         });
     }
 
@@ -293,6 +308,18 @@ fn direct_inference_model_specs(provider: &Provider) -> Result<Vec<InferenceMode
             .then_with(|| b.supports_1m.cmp(&a.supports_1m))
     });
     result.dedup_by(|a, b| a.name == b.name);
+    if provider.id == "modeldeck" {
+        let selected = provider
+            .settings_config
+            .pointer("/env/ANTHROPIC_MODEL")
+            .and_then(Value::as_str);
+        if let Some(index) = result
+            .iter()
+            .position(|model| Some(model.name.as_str()) == selected)
+        {
+            result[..=index].rotate_right(1);
+        }
+    }
     Ok(result)
 }
 
@@ -567,120 +594,11 @@ fn write_meta(path: &Path, applied_profile_id: Option<&str>) -> Result<(), AppEr
     write_json_file(path, &value)
 }
 
-#[allow(clippy::needless_return)]
-fn current_platform_paths() -> Result<ClaudeDesktopPaths, AppError> {
-    #[cfg(target_os = "macos")]
-    {
-        return Ok(macos_paths_from_home(&get_home_dir()));
-    }
-
-    #[cfg(windows)]
-    {
-        let local_app_data = windows_local_app_data_dir();
-        return Ok(windows_paths_from_local_app_data(&local_app_data));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        return Ok(linux_paths_from_config_dir(&linux_config_dir()));
-    }
-
-    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-    {
-        Err(unsupported_platform_error())
-    }
-}
-
-/// Flatpak keeps an app's XDG_CONFIG_HOME inside its sandbox. Claude Desktop
-/// installed natively uses the host's ~/.config by default, which must be
-/// exposed through the Flatpak filesystem permissions.
-///
-/// This is intentionally the host *default* configuration directory. We do
-/// not expose a directory override or attempt to recover a host-custom
-/// XDG_CONFIG_HOME: Flatpak replaces that variable with its private path, so
-/// its original host value is not available reliably from the sandbox. Users
-/// with a custom host XDG_CONFIG_HOME should run the native ModelDeck package.
-#[cfg(target_os = "linux")]
-fn linux_config_dir() -> PathBuf {
-    let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
-    linux_config_dir_from_home(&get_home_dir(), xdg_config_home.as_deref(), is_flatpak())
-}
-
-#[cfg(any(target_os = "linux", all(test, unix)))]
-fn linux_config_dir_from_home(
-    home: &Path,
-    xdg_config_home: Option<&Path>,
-    running_in_flatpak: bool,
-) -> PathBuf {
-    if running_in_flatpak {
-        return home.join(".config");
-    }
-
-    xdg_config_home
-        .filter(|path| path.is_absolute())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".config"))
-}
-
-#[cfg(target_os = "linux")]
-fn is_flatpak() -> bool {
-    Path::new("/.flatpak-info").is_file()
-}
-
-#[cfg(target_os = "linux")]
-fn linux_paths_from_config_dir(config_dir: &Path) -> ClaudeDesktopPaths {
-    paths_from_dirs(config_dir.join("Claude"), config_dir.join("Claude-3p"))
-}
-
-#[cfg(target_os = "macos")]
 fn macos_paths_from_home(home: &Path) -> ClaudeDesktopPaths {
     let app_support = home.join("Library").join("Application Support");
     paths_from_dirs(app_support.join("Claude"), app_support.join("Claude-3p"))
 }
 
-#[cfg(windows)]
-fn windows_local_app_data_dir() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| get_home_dir().join("AppData").join("Local"))
-}
-
-#[cfg(windows)]
-fn windows_paths_from_local_app_data(local_app_data: &Path) -> ClaudeDesktopPaths {
-    let normal_dir = pick_windows_claude_dir(local_app_data, false)
-        .unwrap_or_else(|| local_app_data.join("Claude"));
-    let threep_dir = pick_windows_claude_dir(local_app_data, true)
-        .unwrap_or_else(|| local_app_data.join("Claude-3p"));
-    paths_from_dirs(normal_dir, threep_dir)
-}
-
-#[cfg(windows)]
-fn pick_windows_claude_dir(local_app_data: &Path, threep: bool) -> Option<PathBuf> {
-    let exact_name = if threep { "Claude-3p" } else { "Claude" };
-    let exact = local_app_data.join(exact_name);
-    if exact.exists() {
-        return Some(exact);
-    }
-
-    let mut candidates: Vec<PathBuf> = std::fs::read_dir(local_app_data)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter(|path| {
-            let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-                return false;
-            };
-            let starts = name.starts_with("Claude");
-            let is_threep = name.contains("-3p");
-            starts && is_threep == threep
-        })
-        .collect();
-    candidates.sort();
-    candidates.into_iter().next()
-}
-
-#[cfg(any(target_os = "macos", windows, target_os = "linux", test))]
 fn paths_from_dirs(normal_dir: PathBuf, threep_dir: PathBuf) -> ClaudeDesktopPaths {
     let config_library_path = threep_dir.join(CONFIG_LIBRARY_DIR);
     let profile_path = config_library_path.join(format!("{PROFILE_ID}.json"));
@@ -693,15 +611,6 @@ fn paths_from_dirs(normal_dir: PathBuf, threep_dir: PathBuf) -> ClaudeDesktopPat
         profile_path,
         meta_path,
     }
-}
-
-#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
-fn unsupported_platform_error() -> AppError {
-    AppError::localized(
-        "claude_desktop.unsupported_platform",
-        "当前平台暂不支持 Claude Desktop 3P 配置。支持的平台：macOS、Windows 和 Linux。",
-        "Claude Desktop 3P configuration is not supported on this platform yet. Supported platforms: macOS, Windows, and Linux.",
-    )
 }
 
 #[cfg(test)]
@@ -721,45 +630,6 @@ mod tests {
                 .join("Application Support")
                 .join("Claude-3p"),
         )
-    }
-
-    #[cfg(any(target_os = "linux", all(test, unix)))]
-    #[test]
-    fn linux_config_dir_uses_absolute_xdg_config_home_outside_flatpak() {
-        let home = Path::new("/home/tester");
-        let xdg = Path::new("/mnt/config");
-
-        assert_eq!(
-            linux_config_dir_from_home(home, Some(xdg), false),
-            PathBuf::from("/mnt/config")
-        );
-    }
-
-    #[cfg(any(target_os = "linux", all(test, unix)))]
-    #[test]
-    fn linux_config_dir_falls_back_for_missing_or_relative_xdg_config_home() {
-        let home = Path::new("/home/tester");
-
-        assert_eq!(
-            linux_config_dir_from_home(home, None, false),
-            PathBuf::from("/home/tester/.config")
-        );
-        assert_eq!(
-            linux_config_dir_from_home(home, Some(Path::new("relative/config")), false),
-            PathBuf::from("/home/tester/.config")
-        );
-    }
-
-    #[cfg(any(target_os = "linux", all(test, unix)))]
-    #[test]
-    fn linux_config_dir_uses_host_config_when_cc_switch_runs_in_flatpak() {
-        let home = Path::new("/home/tester");
-        let private_xdg = Path::new("/home/tester/.var/app/com.ccswitch.desktop/config");
-
-        assert_eq!(
-            linux_config_dir_from_home(home, Some(private_xdg), true),
-            PathBuf::from("/home/tester/.config")
-        );
     }
 
     fn test_db() -> Database {
@@ -808,6 +678,7 @@ mod tests {
                     model: "claude-sonnet-4-6".to_string(),
                     label_override: None,
                     supports_1m: Some(true),
+                    ..Default::default()
                 },
             )]),
             ..Default::default()
@@ -869,6 +740,7 @@ mod tests {
                     model: id.to_string(),
                     label_override: None,
                     supports_1m: None,
+                    ..Default::default()
                 },
             )
         })
