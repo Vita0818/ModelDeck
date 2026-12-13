@@ -71,7 +71,8 @@ zstd = "0.13"
 tauri-plugin-single-instance = "2"
 libc = "0.2"
 objc2 = "0.5"
-objc2-app-kit = { version = "0.2", features = ["NSColor"] }
+objc2-foundation = { version = "0.2", features = ["NSThread"] }
+objc2-app-kit = { version = "0.2", features = ["NSApplication", "NSColor", "NSResponder", "NSWindow"] }
 
 # Keep file and line information for backtraces without retaining full debugger
 # data and incremental object caches from repeated desktop builds and test runs.

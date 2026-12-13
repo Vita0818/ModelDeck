@@ -156,12 +156,44 @@ pub fn refresh_tray_menu(app: &tauri::AppHandle) {
 }
 
 pub fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        #[cfg(target_os = "macos")]
-        apply_tray_policy(app, true);
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        if let Some(window) = app.get_webview_window("main") {
+            #[cfg(target_os = "macos")]
+            apply_tray_policy(&app, true);
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+            #[cfg(target_os = "macos")]
+            raise_window_native(&window);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn raise_window_native(window: &tauri::WebviewWindow) {
+    use objc2_app_kit::{NSApplication, NSWindow};
+    use objc2_foundation::MainThreadMarker;
+
+    let Ok(pointer) = window.ns_window() else {
+        return;
+    };
+    if pointer.is_null() {
+        return;
+    }
+
+    // Tauri's generic show/focus path can leave an accessory app's window
+    // ordered out during launch. Order it directly through AppKit, then
+    // activate the application so macOS also switches to the window's Space.
+    unsafe {
+        let ns_window = &*pointer.cast::<NSWindow>();
+        ns_window.orderFrontRegardless();
+        ns_window.makeKeyAndOrderFront(None);
+        // SAFETY: show_main_window always dispatches this helper from
+        // Tauri's main-thread queue.
+        let mtm = MainThreadMarker::new_unchecked();
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     }
 }
 

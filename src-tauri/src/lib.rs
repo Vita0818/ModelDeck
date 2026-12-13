@@ -307,7 +307,6 @@ pub fn run() {
                     db_version: Some(version),
                     supported_version: Some(database::SCHEMA_VERSION),
                 });
-                tray::show_main_window(app.handle());
                 return Ok(());
             }
             let initialized = (|| -> Result<Arc<Database>, AppError> {
@@ -344,7 +343,6 @@ pub fn run() {
                         db_version: None,
                         supported_version: None,
                     });
-                    tray::show_main_window(app.handle());
                     return Ok(());
                 }
             };
@@ -363,9 +361,6 @@ pub fn run() {
                     icon = icon.icon(image).icon_as_template(true);
                 }
                 icon.build(app)?;
-            }
-            if !settings::get_settings().silent_startup {
-                tray::show_main_window(app.handle());
             }
             let startup = state.clone();
             let startup_app = app.handle().clone();
@@ -572,6 +567,20 @@ pub fn run() {
                         "Native termination could not restore client configuration: {error}"
                     ),
                 }
+            }
+        }
+        RunEvent::Ready => {
+            if !verify_install
+                && (!settings::get_settings().silent_startup
+                    || init_status::get_init_error().is_some())
+            {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    // macOS can otherwise hand activation back to Finder while
+                    // the application is still finishing its launch sequence.
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    tray::show_main_window(&app);
+                });
             }
         }
         #[cfg(target_os = "macos")]
